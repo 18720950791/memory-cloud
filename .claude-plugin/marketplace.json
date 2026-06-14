@@ -1,0 +1,19 @@
+{
+  "name": "kagura-memory-cloud",
+  "owner": {
+    "name": "Kagura AI, Inc.",
+    "email": "fumikazu.kiyota@gmail.com"
+  },
+  "metadata": {
+    "description": "Kagura Memory Cloud — Universal AI Memory Platform"
+  },
+  "plugins": [
+    {
+      "name": "kagura-memory",
+      "source": "./",
+      "description": "Persistent AI memory with session management, recall/save, and setup tools",
+      "category": "productivity",
+      "homepage": "https://github.com/kagura-ai/memory-cloud"
+    }
+  ]
+}

@@ -1,0 +1,855 @@
+"""Kagura Memory Cloud - FastAPI Application Entry Point.
+
+Based on: kagura-ai/src/kagura/api/server.py
+"""
+
+import asyncio
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.base import BaseHTTPMiddleware
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from config.constants import APP_VERSION
+from config.settings import get_settings
+from utils.exceptions import (
+    AdminProtectionError,
+    AuthorizationError,
+    DatabaseConnectionError,
+    MemoryCloudException,
+)
+from utils.logger import get_logger, setup_logger
+
+# Setup logger first
+setup_logger()
+logger = get_logger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan events."""
+    # Startup
+    logger.info("application_starting", version=app.version)
+
+    # Fail-closed: refuse to boot if OAuth endpoint overrides (E2E test-IdP
+    # harness, #937) are active in production — they would redirect token
+    # exchange to a non-Google/non-GitHub host.
+    from auth.oauth_endpoints import assert_oauth_endpoints_safe
+
+    assert_oauth_endpoints_safe()
+
+    # Migrations are managed by Alembic: `alembic upgrade head`
+
+    # Initialize auth routes (Issue #13, #31)
+    import auth.roles
+    from api.routes.auth import initialize_auth_routes
+    from auth.oauth2 import OAuth2Manager
+    from auth.session import SessionManager
+    from config.database import get_redis_url
+
+    # Initialize RoleManager first (required for user role assignment)
+    # Issue #38: Now using PostgreSQL persistence with async sessions
+    auth.roles._role_manager = auth.roles.RoleManager(use_postgres=True)
+    logger.info("role_manager_initialized (postgresql mode)")
+
+    # Initialize OAuth2 and Session managers
+    # Issue #51: OAuth2Manager is optional (only when Google OAuth is configured)
+    import os
+
+    global _session_middleware_manager
+    google_client_id = os.getenv("GOOGLE_CLIENT_ID", "")
+    oauth2_manager = OAuth2Manager(provider="google") if google_client_id else None
+    _session_middleware_manager = SessionManager(redis_url=get_redis_url())
+    initialize_auth_routes(oauth2_manager, _session_middleware_manager)
+    if oauth2_manager:
+        logger.info("auth_routes_initialized (google oauth enabled)")
+    else:
+        logger.info("auth_routes_initialized (password only, google oauth disabled)")
+
+    # Start background task scheduler
+    from tasks import (
+        get_scheduler,
+        schedule_bm25_drift_tasks,
+        schedule_credentials_tasks,
+        schedule_embedding_tasks,
+        schedule_erasure_tasks,
+        schedule_file_tasks,
+        schedule_mcp_tasks,
+        schedule_neural_tasks,
+        schedule_resource_indexer_jobs,
+        schedule_semantic_edge_reverify_tasks,
+        schedule_sleep_tasks,
+        start_scheduler,
+    )
+
+    scheduler = get_scheduler()
+    schedule_neural_tasks(scheduler)
+    schedule_mcp_tasks(scheduler)
+    schedule_credentials_tasks(scheduler)
+    schedule_embedding_tasks(scheduler)
+    schedule_resource_indexer_jobs(scheduler)
+    schedule_sleep_tasks(scheduler)
+    schedule_bm25_drift_tasks(scheduler)
+    schedule_erasure_tasks(scheduler)
+    schedule_file_tasks(scheduler)
+    schedule_semantic_edge_reverify_tasks(scheduler)
+    start_scheduler()
+    logger.info("background_tasks_scheduled")
+
+    logger.info("application_started")
+
+    yield
+
+    # Shutdown
+    logger.info("application_shutting_down")
+
+    # Stop scheduler
+    from tasks import shutdown_scheduler
+
+    shutdown_scheduler()
+    logger.info("scheduler_stopped")
+
+    # Stop the dedicated Stripe erasure ThreadPoolExecutor (Issue #468).
+    # ``wait=False`` returns immediately so lifespan shutdown is not held
+    # by in-flight Stripe HTTP calls — k8s SIGKILL after the grace period
+    # is the existing process-exit fallback either way, and erasure is
+    # best-effort (Stripe processes the request server-side regardless of
+    # whether we read the ack). No-op when billing is disabled.
+    from services.stripe_service import shutdown_erasure_executor
+
+    shutdown_erasure_executor()
+    logger.info("stripe_erasure_executor_stopped")
+
+    # Release blob storage (Issue #485)
+    from storage.factory import close_blob_storage
+
+    await close_blob_storage()
+    logger.info("blob_storage_closed")
+
+    # Close database
+    from db.base import close_db
+
+    await close_db()
+    logger.info("application_stopped")
+
+
+# Create FastAPI app
+openapi_tags = [
+    # Authentication & Users
+    {"name": "authentication", "description": "OAuth2 login and session management"},
+    {"name": "users", "description": "User profile and settings"},
+    {
+        "name": "account-erasure",
+        "description": (
+            "GDPR Art.17 / APPI 第22条 right-to-erasure self-service flow "
+            "(Issue #360). Session-only auth (no API keys)."
+        ),
+    },
+    # Workspace
+    {"name": "workspace", "description": "Workspace dashboard and stats"},
+    {"name": "workspaces", "description": "Workspace CRUD operations"},
+    {"name": "workspace-plan", "description": "Workspace plan management (self-service)"},
+    {"name": "invitations", "description": "Team member invitations"},
+    {"name": "member-credentials", "description": "API key and OAuth credential management"},
+    # Memory & Search
+    {"name": "contexts", "description": "Context management"},
+    {"name": "context-search-config", "description": "Per-context search settings"},
+    {
+        "name": "memory",
+        "description": "MCP memory operations (remember, recall, forget, explore, reference)",
+    },
+    {
+        "name": "attachments",
+        "description": (
+            "DEPRECATED (Issue #555): legacy file attachment routes return HTTP 410 Gone. "
+            "Use the `files` tag (`/api/v1/files/*`) instead."
+        ),
+    },
+    {
+        "name": "files",
+        "description": (
+            "Platform-managed file storage (Issue #485). Presigned upload to "
+            "Cloudflare R2, per-workspace quota."
+        ),
+    },
+    {"name": "graph", "description": "Neural Memory graph operations"},
+    {
+        "name": "agent-state",
+        "description": (
+            "Agent Memory Substrate (epic #885): per-context key→value scratch "
+            "state lane with optional TTL. Structurally excluded from recall(). "
+            "REST companion to the set_state / get_state MCP tools."
+        ),
+    },
+    {
+        "name": "retrieval-feedback",
+        "description": (
+            "Agent Memory Substrate (epic #885): append-only retrieval-helpful "
+            "signal per (context, memory). Read-adjacent (Viewer+); collected but "
+            "not auto-acted-on until the golden eval gate (#344) is green. REST "
+            "companion to the feedback MCP tool."
+        ),
+    },
+    # Integrations
+    {"name": "api-keys", "description": "MCP API key management"},
+    {"name": "oauth2-server", "description": "OAuth2 client management"},
+    {"name": "external-keys", "description": "External API keys (OpenAI, Cohere, etc.)"},
+    {"name": "resource-tokens", "description": "Resource token management"},
+    {"name": "resource-ingest", "description": "External data ingestion API"},
+    {"name": "resource-schema", "description": "Resource schema registry"},
+    {"name": "resource-indexer", "description": "Resource indexer runtime state"},
+    {
+        "name": "workspace-connectors",
+        "description": "ai-worker chat-ingest connector provisioning",
+    },
+    {
+        "name": "analyses",
+        "description": (
+            "Memory Broadlistening analysis runs. REST companion to the "
+            "5 MCP tools (analyze_context / get_analysis / list_analyses "
+            "/ get_active_analysis / get_cluster). Behind a 4-stage gate: "
+            "workspace owner + Pro tier + per-day quota + workspace allowlist."
+        ),
+    },
+    # Public API
+    {"name": "public-search", "description": "Public REST API for search"},
+    {"name": "mcp-api", "description": "MCP server tools listing and status"},
+    # Admin
+    {"name": "admin", "description": "Admin: user management and system stats"},
+    {"name": "admin-plans", "description": "Admin: plan tier and quota management"},
+    {"name": "neural-config", "description": "Admin: neural memory configuration"},
+    {
+        "name": "sleep-reports",
+        "description": "Admin: Sleep Maintenance execution reports and audit log",
+    },
+    {
+        "name": "bm25-drift (preview)",
+        "description": (
+            "Admin: BM25 IDF drift observability (Issue #343). "
+            "Cron is disabled by default and scheduled for production "
+            "enablement in v0.14.0 alongside Privacy Policy (#359) and "
+            "right-to-erasure (#360)."
+        ),
+    },
+    {"name": "system-admins", "description": "Admin: system administrator management"},
+    # System
+    {"name": "config", "description": "Environment configuration management (admin)"},
+    {"name": "system", "description": "System health and info"},
+    {"name": "well-known", "description": "OAuth2 discovery endpoints"},
+]
+
+app = FastAPI(
+    title="Kagura Memory Cloud",
+    description="Universal AI Memory Platform - Remote MCP Server + Web Management",
+    version=APP_VERSION,
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_tags=openapi_tags,
+    lifespan=lifespan,
+)
+
+# Get settings
+settings = get_settings()
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Session middleware (Issue #13, #31)
+# Note: SessionManager is initialized in lifespan() and assigned to global
+_session_middleware_manager = None
+
+
+# Wrapper middleware to use global SessionManager
+class SessionMiddlewareWrapper(BaseHTTPMiddleware):
+    """Wrapper to inject SessionManager after lifespan initialization."""
+
+    async def dispatch(self, request: Request, call_next):
+        if _session_middleware_manager:
+            from api.middleware.session import SessionMiddleware
+
+            middleware = SessionMiddleware(app, _session_middleware_manager)
+            return await middleware.dispatch(request, call_next)
+        else:
+            # Before initialization, skip session check
+            return await call_next(request)
+
+
+app.add_middleware(SessionMiddlewareWrapper)
+
+# Rate Limiting Middleware (Issue #251)
+# Must be added AFTER SessionMiddleware (so it runs BEFORE session auth)
+# Execution order: RateLimit → Session → Route handler
+from api.middleware.rate_limit import RateLimitMiddleware  # noqa: E402
+
+app.add_middleware(RateLimitMiddleware)
+logger.info("rate_limit_middleware_registered")
+
+# Request Logging Middleware (Issue #48, #50)
+# Must be added LAST (so it runs outermost — records after all other middleware)
+# Execution order: RequestLogger → RateLimit → Session → Route handler → (response logged)
+from api.middleware.request_logger import RequestLoggingMiddleware  # noqa: E402
+
+app.add_middleware(RequestLoggingMiddleware)
+logger.info("request_logging_middleware_registered")
+
+
+# ============================================================================
+# Exception Handlers
+# ============================================================================
+
+
+@app.exception_handler(MemoryCloudException)
+async def memory_cloud_exception_handler(
+    request: Request, exc: MemoryCloudException
+) -> JSONResponse:
+    """Handle MemoryCloudException."""
+    logger.error(
+        "exception_occurred",
+        error=exc.error_code,
+        message=exc.message,
+        status_code=exc.status_code,
+        path=request.url.path,
+    )
+
+    # CWE-639 defense in depth: deny-class exceptions carry log-only
+    # ``reason`` on a private attribute and must never leak forensics
+    # through ``details``. Strip uniformly so future ``**details`` drift
+    # on either type cannot reopen the workspace-enumeration vector.
+    details = {} if isinstance(exc, (AuthorizationError, AdminProtectionError)) else exc.details
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": exc.error_code,
+            "message": exc.message,
+            "details": details,
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Map FastAPI's default 422 onto the canonical ``{error, message, details}``
+    envelope (#992 Phase 1).
+
+    Without this handler, request-body validation failures emit FastAPI's
+    default ``{"detail": [ ... ]}`` array, which (a) diverges from the
+    canonical shape that ``ValidationError`` (``VAL-001``) already produces
+    via ``memory_cloud_exception_handler``, and (b) **echoes the rejected
+    ``input``** (plus ``ctx``/``url``) — a payload-reflection / info-disclosure
+    risk on a surface that freezes at 1.0. We project each error to a trimmed
+    ``{loc, msg, type}`` and drop ``input``/``ctx``/``url`` entirely so a
+    mistyped password, token, or PII field is never reflected back.
+    """
+    errors = [
+        {
+            "loc": list(err.get("loc", [])),
+            "msg": err.get("msg", ""),
+            "type": err.get("type", ""),
+        }
+        for err in exc.errors()
+    ]
+    logger.warning(
+        "request_validation_error",
+        path=request.url.path,
+        error_count=len(errors),
+    )
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": "VAL-001",
+            "message": "Request validation failed",
+            "details": {"errors": errors},
+        },
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """Reshape FastAPI/Starlette's default ``{"detail": ...}`` into the canonical
+    ``{error, message, details}`` envelope (#992 Phase 2 stopgap).
+
+    The ~330 route-level ``raise HTTPException`` sites not yet assigned a
+    semantic ``NAMESPACE-NNN`` code still emit FastAPI's default shape. This
+    handler freezes the error *shape* across all of them in one place so the
+    1.0 contract exposes a single envelope; per-site semantic-code assignment
+    is a post-1.0 improvement. ``error`` carries the reserved ``HTTP-<status>``
+    placeholder namespace (distinct from the semantic ``AUTH-``/``ADMIN-``/
+    ``VAL-``/``REQ-`` codes), and ``exc.headers`` is passed through so RFC 6750
+    ``WWW-Authenticate`` challenges (Bearer / insufficient_scope) survive.
+
+    A string ``detail`` becomes ``message`` with empty ``details``; a structured
+    (dict/list) ``detail`` is preserved verbatim under ``details.detail`` (the
+    only such sites are the external-keys conflict payloads) with a generic
+    ``message``. Shape-only: it does NOT apply the CWE-639 deny-class ``details``
+    strip that ``memory_cloud_exception_handler`` does. The remaining raw 403
+    detail strings were audited for forensic leakage in the #992 review; the one
+    cross-workspace existence-oracle smell is tracked in #1011.
+    """
+    detail = exc.detail
+    if isinstance(detail, str):
+        message = detail
+        details: dict = {}
+    else:
+        # Structured (dict/list) detail — e.g. the external-keys reranker /
+        # embeddings conflict payloads (external_keys.py). Preserve it under
+        # ``details.detail`` so consumers that branch on the structured object
+        # keep working; ``message`` stays generic since there is no single
+        # human string.
+        message = "Request failed"
+        details = {"detail": detail}
+    logger.warning(
+        "http_exception",
+        status_code=exc.status_code,
+        path=request.url.path,
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": f"HTTP-{exc.status_code}",
+            "message": message,
+            "details": details,
+        },
+        headers=getattr(exc, "headers", None),
+    )
+
+
+def _database_unavailable_response(request: Request, exc: Exception) -> JSONResponse:
+    """Shared 503 response for any DB-backend failure (#193).
+
+    Reuses the ``DatabaseConnectionError`` exception class so that the
+    status code, error code, and message stay in one place and match the
+    shape emitted by ``memory_cloud_exception_handler`` for any code path
+    that raises it directly.
+    """
+    wrapped = DatabaseConnectionError()
+    logger.error(
+        "database_error",
+        error_code=wrapped.error_code,
+        error_type=type(exc).__name__,
+        path=request.url.path,
+        exc_info=True,
+    )
+    return JSONResponse(
+        status_code=wrapped.status_code,
+        content={
+            "error": wrapped.error_code,
+            "message": wrapped.message,
+            "details": wrapped.details,
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    return _database_unavailable_response(request, exc)
+
+
+async def connection_error_handler(request: Request, exc: ConnectionError) -> JSONResponse:
+    """Handle raw network errors from the DB driver (#193).
+
+    When the async engine cannot even open a connection, asyncpg raises a
+    bare ``ConnectionRefusedError`` (``OSError`` subclass) that SQLAlchemy
+    does not wrap, so the ``SQLAlchemyError`` handler above never sees it.
+    Before this handler, public routes like ``GET /public/{context_id}/info``
+    and ``GET /invitations/{token}`` — which run before any auth dependency
+    — would bubble a bare "Internal Server Error" 500 whenever the DB was
+    briefly unreachable.
+
+    Registered on the specific subclasses (``ConnectionRefusedError``,
+    ``ConnectionResetError``, ``ConnectionAbortedError``, ``BrokenPipeError``)
+    rather than the base ``ConnectionError`` so we do NOT catch the plain
+    ``ConnectionError("Failed to connect to Redis: ...")`` raised from
+    ``auth/session.py``, which is a Redis-specific failure that should not
+    be reported as a database outage.
+    """
+    return _database_unavailable_response(request, exc)
+
+
+# Register on specific OSError subclasses raised by asyncpg / low-level
+# socket code, NOT on the base ConnectionError. See docstring above.
+for _exc_cls in (
+    ConnectionRefusedError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+):
+    app.add_exception_handler(_exc_cls, connection_error_handler)
+
+
+# ============================================================================
+# Routes
+# ============================================================================
+
+from api.routes import (  # noqa: E402
+    admin,
+    admin_neural,  # Issue #406: Manual kNN calibration recalibrate trigger
+    admin_plans,
+    admin_signup_gate,  # Issue #358: admin-configurable signup gate
+    admin_sleep,  # Issue #247: Manual Sleep Maintenance trigger
+    agent_state,  # Issue #906: REST surface for the agent session-state lane
+    analyses,  # Issue #496: Memory Broadlistening API endpoints
+    api_keys,
+    attachments,  # Issue #330 → deprecated by #555 (returns HTTP 410 Gone)
+    auth,
+    bm25_drift,  # Issue #343: BM25 IDF drift admin (preview, cron disabled by default)
+    config,
+    connectors_slack,  # Spec 2026-06-02: Slack connector OAuth install/callback
+    context_search_config,
+    contexts,
+    cost_aggregation,  # Issue #472: cost aggregation API (admin + workspace-scoped)
+    external_keys,
+    feedback,  # Issue #888: retrieval feedback signal
+    files,  # Issue #485: platform-managed R2 file storage
+    graph,
+    invitations,
+    mcp,
+    me_account,  # Issue #360: GDPR right-to-erasure self-service endpoints
+    me_oauth,  # Issue #515: manual IdP refresh endpoint
+    member_credentials,
+    memory,
+    neural_config,
+    oauth,
+    public_search,  # Issue #238: Public Search API
+    resource_indexer,  # Issue #326: Indexer status visibility API
+    resource_ingest,  # Issue #238: Resource Ingest API
+    resource_schema,  # Issue #238: Schema Management API
+    resource_tokens,  # Issue #242: Resource Token Management API
+    resources,  # Issue #47: Workspace resource list
+    sleep_reports,  # Issue #179: Sleep Report admin UI
+    system,
+    system_admins,
+    users,
+    well_known,
+    workers,  # Spec 2026-06-02: ai-worker config endpoint
+    workspace,
+    workspace_connectors,  # Issue #851: ai-worker connector setup
+    workspace_plan,
+    workspaces,
+)
+
+# Auth routes (Phase 1 - OAuth2 user login)
+app.include_router(auth.router, prefix="/api/v1")
+
+# User profile routes (Issue #175 - Timezone settings)
+app.include_router(users.router, prefix="/api/v1")
+
+# Account erasure self-service routes (Issue #360 - GDPR Art.17 / APPI compliance)
+app.include_router(me_account.router, prefix="/api/v1")
+
+# Manual OAuth refresh endpoint (Issue #515 - manual IdP re-sync)
+app.include_router(me_oauth.router, prefix="/api/v1")
+
+# OAuth2 Server routes (Issue #33 - OAuth2 client management)
+app.include_router(oauth.router, prefix="/api/v1")
+
+# API Keys routes (Issue #34 - API Keys management)
+app.include_router(api_keys.router, prefix="/api/v1")
+
+# Admin routes (Issue #43 - User management and system-wide stats)
+app.include_router(admin.router, prefix="/api/v1")
+
+# Admin Plans routes (Issue #149 - Plan tier management)
+app.include_router(admin_plans.router, prefix="/api/v1")
+
+# System Admins routes (Issue #166 - System Admin vs Workspace Admin RBAC)
+app.include_router(system_admins.router)
+
+# Workspace routes (Issue #115 - Workspace-level stats)
+app.include_router(workspace.router, prefix="/api/v1")
+
+# Workspaces CRUD routes (Issue #115 Phase B - Multi-tenancy)
+app.include_router(workspaces.router, prefix="/api/v1/workspaces")
+
+# Workspace Invitation routes (Issue #165 - Team Collaboration)
+app.include_router(invitations.router, prefix="/api/v1")
+
+# Workspace Plan routes (Issue #164 - User Management拡張)
+app.include_router(workspace_plan.router, prefix="/api/v1")
+
+# Member Credentials routes (Migration 034 - Zero-knowledge credential management)
+app.include_router(member_credentials.router)
+
+# Neural Config routes (Issue #107 - Neural Memory configuration)
+app.include_router(neural_config.router, prefix="/api/v1")
+
+# Sleep Reports admin routes (Issue #179 - Sleep Report admin UI)
+app.include_router(sleep_reports.router, prefix="/api/v1")
+
+# Cost Aggregation routes (Issue #472 - admin cross-workspace + workspace-scoped)
+app.include_router(cost_aggregation.router, prefix="/api/v1")
+
+# Memory Broadlistening API (Issue #496 - 4-stage gate + 6 endpoints)
+app.include_router(analyses.router, prefix="/api/v1")
+
+# Admin Sleep trigger (Issue #247 - Manual Sleep Maintenance trigger)
+app.include_router(admin_sleep.router, prefix="/api/v1")
+
+# Admin Neural calibrate trigger (Issue #406 Phase B - Manual kNN recalibration)
+app.include_router(admin_neural.router, prefix="/api/v1")
+
+# Admin signup gate (Issue #358: admin-configurable signup gate)
+app.include_router(admin_signup_gate.router, prefix="/api/v1")
+
+# BM25 IDF Drift admin (Issue #343 - cron disabled by default until v0.14.0)
+app.include_router(bm25_drift.router, prefix="/api/v1")
+
+# File storage routes (Issue #485 - platform-managed R2)
+app.include_router(files.router, prefix="/api/v1")
+
+# External API Keys routes (Issue #45 - External keys management)
+app.include_router(external_keys.router, prefix="/api/v1")
+
+# Config routes (Issue #45 - Configuration management)
+app.include_router(config.router, prefix="/api/v1")
+
+# Contexts routes (Issue #82 → #160 - Context-based multi-collection, renamed from projects)
+app.include_router(contexts.router, prefix="/api/v1")
+
+# Context Search Config routes (Issue #130 → #160 - Context-scoped search settings, renamed from project)
+app.include_router(context_search_config.router)
+
+# Agent session-state lane REST routes (Issue #906, follow-up to #889 — router carries its own prefix)
+app.include_router(agent_state.router)
+
+# Retrieval feedback signal route (Issue #888 — router carries its own /api/v1/contexts prefix)
+app.include_router(feedback.router)
+
+# MCP API routes (Issue #45 - MCP tools list and status)
+app.include_router(mcp.router, prefix="/api/v1")
+
+# Memory routes (Phase 2.2)
+app.include_router(memory.router, prefix="/api/v1/memory")
+
+# Attachments routes — DEPRECATED (Issue #330 → #555); routes return HTTP 410 Gone
+app.include_router(attachments.router, prefix="/api/v1")
+
+# Resource Ingest routes (Issue #238 - Public Context incremental indexing)
+app.include_router(resource_ingest.router, prefix="/api/v1")
+
+# Resource Schema routes (Issue #238 - Schema Registry)
+app.include_router(resource_schema.router, prefix="/api/v1")
+
+# Resource Indexer Status routes (Issue #326 - per-resource observability)
+app.include_router(resource_indexer.router, prefix="/api/v1")
+
+# Resource list route (Issue #47 - Web UI resource list)
+app.include_router(resources.router, prefix="/api/v1")
+
+# Resource Token routes (Issue #242 - Resource Token Management)
+app.include_router(resource_tokens.router, prefix="/api/v1")
+
+# Workspace connector setup route (Issue #851 - ai-worker connector provisioning)
+app.include_router(workspace_connectors.router, prefix="/api/v1")
+app.include_router(workers.router, prefix="/api/v1")
+app.include_router(connectors_slack.router, prefix="/api/v1")
+
+# Public Search routes (Issue #238 - Public REST API)
+app.include_router(public_search.router, prefix="/api/v1")
+
+# Graph routes (Issue #46 Phase 5 - Neural Memory stats)
+app.include_router(graph.router, prefix="/api/v1")
+
+# Usage routes removed in #810: the user-scoped /usage/{current,history,breakdown}
+# endpoints were orphaned after #668 dropped per-user plans and were superseded by
+# the workspace-scoped /workspace/usage/* twins. The api.routes.usage module is
+# retained only for the shared response models + helpers that workspace.py imports.
+
+# System routes
+app.include_router(system.router, prefix="/api/v1")
+
+# Well-known endpoints (OAuth2 metadata)
+app.include_router(well_known.router, prefix="/.well-known")
+
+# Billing Plugin (OSS: disabled by default)
+# When enabled, registers self-service plan management routes (Stripe integration)
+from plugins.billing import is_billing_enabled  # noqa: E402
+
+if is_billing_enabled():
+    from plugins.billing.routes import router as billing_router
+
+    app.include_router(billing_router, tags=["billing"])
+    logger.info("billing_plugin_enabled")
+else:
+    logger.info("billing_plugin_disabled (plan changes are admin-only)")
+
+# MCP Remote Server (Phase 3)
+# Custom route to avoid 307 redirect from app.mount
+from mcp_server.transport import mcp_asgi_app  # noqa: E402
+
+
+@app.api_route(
+    "/mcp/w/{workspace_id}{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    include_in_schema=False,
+)
+async def mcp_workspace_handler(request: Request, workspace_id: str, path: str):
+    """Handle workspace-scoped MCP requests.
+
+    Issue #XXX: Allows Claude Desktop to register multiple workspaces
+    with unique URLs (same URL limitation workaround).
+
+    URL format: /mcp/w/{workspace_id} or /mcp/w/{workspace_id}/
+    The workspace_id is validated against the API key's workspace scope.
+    """
+    scope = dict(request.scope)
+    # Store workspace_id from URL for validation in transport layer
+    scope["workspace_id_from_url"] = workspace_id
+    # Normalize path to /mcp/ (strip workspace prefix)
+    if not path:
+        scope["path"] = "/mcp/"
+    else:
+        scope["path"] = f"/mcp{path}"
+
+    return await mcp_asgi_app(scope, request.receive, request._send)
+
+
+@app.api_route(
+    "/mcp{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    include_in_schema=False,
+)
+async def mcp_handler(request: Request, path: str):
+    """Handle MCP requests without 307 redirect.
+
+    FastAPI's app.mount() enforces trailing slash redirect, which causes
+    issues with MCP clients. This custom handler allows both /mcp and /mcp/
+    to work seamlessly.
+    """
+    scope = dict(request.scope)
+    # Normalize path: /mcp → /mcp/ (FastAPI strips /mcp prefix, leaving empty path)
+    if not path:
+        scope["path"] = "/mcp/"
+    else:
+        scope["path"] = f"/mcp{path}"
+
+    return await mcp_asgi_app(scope, request.receive, request._send)
+
+
+# API documentation endpoint (Issue #39)
+# Serve generated OpenAPI spec from file
+from pathlib import Path  # noqa: E402
+
+from fastapi.responses import FileResponse  # noqa: E402
+
+
+@app.get("/static/api/openapi.json", include_in_schema=False)
+async def serve_openapi_spec():
+    """Serve the generated OpenAPI specification file."""
+    openapi_file = Path(__file__).parent.parent.parent / "public" / "api" / "openapi.json"
+    if openapi_file.exists():
+        return FileResponse(openapi_file, media_type="application/json")
+    # Fallback: generate on-the-fly from FastAPI
+    return JSONResponse(app.openapi())
+
+
+@app.get("/")
+async def root():
+    """Root endpoint."""
+    return {
+        "name": "Kagura Memory Cloud",
+        "version": "0.1.0",
+        "description": "Remote MCP Server + Web Management",
+        "status": "ok",
+    }
+
+
+@app.get("/health")
+async def health():
+    """Health check endpoint (liveness probe — always fast)."""
+    return {"status": "ok"}
+
+
+@app.get("/readiness")
+async def readiness():
+    """Readiness probe for blue-green deploy.
+
+    Checks PostgreSQL, Qdrant, and Redis connectivity with tight timeouts.
+    Returns 200 only when all backends are reachable.
+    Returns 503 if any backend is unavailable.
+
+    Note: Uses _get_session_factory() directly (not Depends(get_db)) because
+    this is a standalone probe, not a typical route handler.
+    """
+
+    async def _check_postgres() -> str:
+        try:
+            from sqlalchemy import text
+
+            from db.base import _get_session_factory
+
+            async with _get_session_factory()() as session:
+                await session.execute(text("SELECT 1"))
+            return "ok"
+        except Exception as exc:
+            logger.warning("readiness_check_failed", backend="postgres", error=str(exc))
+            return "error"
+
+    async def _check_qdrant() -> str:
+        try:
+            from db.qdrant import get_qdrant_client
+
+            qdrant = get_qdrant_client()
+            await qdrant.get_collections()
+            return "ok"
+        except Exception as exc:
+            logger.warning("readiness_check_failed", backend="qdrant", error=str(exc))
+            return "error"
+
+    async def _check_redis() -> str:
+        try:
+            from db.redis import get_redis_client
+
+            redis = get_redis_client()
+            await redis.ping()
+            return "ok"
+        except Exception as exc:
+            logger.warning("readiness_check_failed", backend="redis", error=str(exc))
+            return "error"
+
+    # Run all checks concurrently with a single 3s budget
+    try:
+        pg, qd, rd = await asyncio.wait_for(
+            asyncio.gather(_check_postgres(), _check_qdrant(), _check_redis()),
+            timeout=3.0,
+        )
+    except TimeoutError:
+        logger.warning("readiness_check_timeout", timeout=3.0)
+        pg, qd, rd = "error", "error", "error"
+
+    checks = {"postgres": pg, "qdrant": qd, "redis": rd}
+    all_ok = all(v == "ok" for v in checks.values())
+    status_code = 200 if all_ok else 503
+    return JSONResponse(
+        content={"status": "ready" if all_ok else "not_ready", "checks": checks},
+        status_code=status_code,
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "api.main:app",
+        host=settings.api_host,
+        port=settings.api_port,
+        reload=True,
+        log_level=settings.log_level.lower(),
+    )

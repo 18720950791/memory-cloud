@@ -1,0 +1,643 @@
+"""Application settings using Pydantic Settings.
+
+Environment variables are loaded from .env file.
+Use ENV_FILE environment variable to specify which file to load.
+Database URLs are managed directly via os.getenv() in config/database.py.
+"""
+
+import os
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from utils.media_types import MEDIA_TYPE_RE, normalize_media_type
+
+
+class Settings(BaseSettings):
+    """Application settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=os.getenv("ENV_FILE", ".env.dev"),  # Default: .env.dev
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        env_prefix="",  # No prefix
+    )
+
+    # OAuth2 - PKCE enforcement (Issue #513)
+    # When True, register the Authlib CodeChallenge extension with
+    # ``required=True`` so token_endpoint_auth_method="none" (public) clients
+    # cannot complete authorization without RFC 7636 PKCE — closes the gap
+    # introduced when Issue #157 added `none` auth without registering the
+    # CodeChallenge extension. Set to False only as an emergency rollback if a
+    # known-good client breaks; the default (True) matches the metadata this
+    # server already advertises (``code_challenge_methods_supported: ["S256"]``).
+    oauth_pkce_required: bool = Field(
+        default=True,
+        description="Enforce PKCE (RFC 7636) at /token for public clients",
+    )
+
+    # OAuth2 - Device Authorization Grant (RFC 8628, Issue #536)
+    oauth_device_code_expires_in: int = Field(
+        default=600,
+        description="Device code lifetime in seconds (default: 10 min per RFC 8628)",
+    )
+    oauth_device_polling_interval: int = Field(
+        default=5,
+        description="Minimum polling interval in seconds for device code grant",
+    )
+
+    # OAuth2 - Google
+    google_client_id: str = Field(default="", description="Google OAuth2 Client ID")
+    google_client_secret: str = Field(default="", description="Google OAuth2 Client Secret")
+    google_redirect_uri: str = Field(
+        default="http://localhost:8080/auth/google/callback",
+        description="OAuth2 Redirect URI",
+    )
+
+    # OAuth2 - GitHub (optional)
+    github_client_id: str | None = Field(default=None, description="GitHub OAuth2 Client ID")
+    github_client_secret: str | None = Field(
+        default=None, description="GitHub OAuth2 Client Secret"
+    )
+
+    # OAuth2 - Azure (optional)
+    azure_client_id: str | None = Field(default=None, description="Azure OAuth2 Client ID")
+    azure_client_secret: str | None = Field(default=None, description="Azure OAuth2 Client Secret")
+    azure_tenant_id: str | None = Field(default=None, description="Azure Tenant ID")
+
+    # Security
+    api_key_secret: str = Field(
+        default="dev-secret-change-in-production",
+        description="API Key encryption secret (32+ bytes)",
+    )
+    # Issue #947: throttle window (seconds) for api_keys.last_used_at writes.
+    # last_used_at is updated at most once per window per key, so a hot MCP
+    # client (one auth per tool call) does not trigger a row UPDATE+commit on
+    # every request. Minute-level precision is plenty for the "Last used" UI.
+    api_key_last_used_throttle_seconds: int = Field(
+        default=60,
+        description="Min seconds between api_keys.last_used_at writes per key (Issue #947)",
+    )
+    # ai-worker (kagura-memory-ai-worker) service auth. The worker presents this
+    # as a Bearer token to GET /api/v1/workers/config (Spec 2026-06-02). Empty
+    # disables the worker config endpoint (fail-closed). Use: openssl rand -hex 32.
+    #
+    # SECURITY NOTE: Settings are read once at process startup and cached as a
+    # module-level singleton (see get_settings()). Rotating WORKER_SERVICE_TOKEN
+    # in the environment requires a process restart to take effect — the in-memory
+    # cached value is not reloaded automatically. This applies to all secrets in
+    # this class. Ensure your secret-rotation runbook includes a rolling restart.
+    worker_service_token: str = Field(
+        default="",
+        description="Shared bearer token authenticating the ai-worker to /api/v1/workers/* (RFC 6750)",
+    )
+    # Public MCP base URL handed back to the worker in its config so it can write
+    # memories. Defaults to local dev; override in prod (e.g. https://memory.kagura-ai.com/mcp).
+    kmc_mcp_url: str = Field(
+        default="http://localhost:8080/mcp",
+        description="Public MCP base URL returned to ai-worker connectors for memory writes",
+    )
+    # Slack connector OAuth (shared Kagura Slack app). Empty client_id disables
+    # the Slack connect flow (Spec 2026-06-02, Plan 4).
+    slack_client_id: str = Field(default="", description="Slack app OAuth client id")
+    slack_client_secret: str = Field(default="", description="Slack app OAuth client secret")
+    slack_redirect_uri: str = Field(
+        default="http://localhost:8080/api/v1/connectors/slack/callback",
+        description="Slack OAuth redirect URI (must match the Slack app config)",
+    )
+    slack_oauth_scopes: str = Field(
+        default="channels:history,channels:read,groups:history,chat:write,team:read,users:read",
+        description="Comma-separated Slack bot scopes requested at install",
+    )
+    jwt_secret: str = Field(
+        default="dev-secret-change-in-production", description="JWT signing secret (32+ bytes)"
+    )
+    jwt_algorithm: str = Field(default="HS256", description="JWT algorithm")
+    jwt_expire_minutes: int = Field(default=60, description="JWT expiration (minutes)")
+    audit_pseudo_salt: str = Field(
+        default="kagura-erasure-v1",
+        description="Per-deployment salt for audit_logs pseudonymization on account erasure (override in production)",
+    )
+    audit_hmac_key: str = Field(
+        default="dev-audit-hmac-change-in-production",
+        description=(
+            "HMAC-SHA256 key for keyed hashing of mutable identifiers in "
+            "audit_logs.old_value_hash / new_value_hash columns (Issue #481, "
+            "OAuth email-sync events). Independent from API_KEY_SECRET so a "
+            "rotation of either does not invalidate the other's audit trail. "
+            "Override in production via AUDIT_HMAC_KEY (use: openssl rand -hex 32)."
+        ),
+    )
+
+    # Session
+    session_ttl_seconds: int = Field(
+        default=7 * 24 * 60 * 60, description="Session TTL (default: 7 days)"
+    )
+
+    # API Settings
+    api_host: str = Field(default="0.0.0.0", description="API host")
+    api_port: int = Field(default=8080, description="API port")
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://localhost:8080",
+        description="CORS allowed origins (comma-separated)",
+    )
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """Parse CORS origins from comma-separated string to list."""
+        return [origin.strip() for origin in self.cors_origins.split(",")]
+
+    frontend_url: str = Field(
+        default="http://localhost:3000",
+        description=(
+            "Frontend application base URL. Used to compose user-facing "
+            "links in transactional email content (e.g. the erasure "
+            "confirmation link delivered to OAuth users in Issue #469). "
+            "Set FRONTEND_URL to the deployed origin in production. The "
+            "field is plain ``str`` rather than ``HttpUrl`` to match the "
+            "existing ``os.getenv('FRONTEND_URL')`` call sites in "
+            "``api/routes/auth.py`` and avoid f-string serialization "
+            "differences — those raw call sites can be migrated in a "
+            "separate cleanup once this field is established."
+        ),
+    )
+
+    # Logging
+    log_level: str = Field(default="INFO", description="Log level")
+    log_colorize: bool = Field(default=True, description="Enable colored logs")
+
+    # Qdrant Security (Issue #273 Security Review)
+    qdrant_api_key: str = Field(
+        default="", description="Qdrant API key (REQUIRED in production, empty for local dev)"
+    )
+
+    # Embedding Configuration
+    embedding_provider: str = Field(
+        default="openai", description="Embedding model provider (openai/cohere/huggingface)"
+    )
+    embedding_model: str = Field(
+        default="text-embedding-3-small", description="Embedding model name"
+    )
+    embedding_dimensions: int = Field(default=512, description="Embedding vector dimensions")
+
+    # Issue #886: hard cap on the deterministic always-load (load_pinned) set.
+    # always-load memories are injected into the agent's context every turn, so
+    # the cap is a safety valve against runaway pinning. When the pinned set
+    # exceeds it, the read is bounded and the response flags truncated=true with
+    # the true total_available (never silently dropped).
+    pinned_load_cap: int = Field(
+        default=100,
+        description="Max memories returned by the deterministic always-load path (#886)",
+    )
+
+    # Ollama Configuration (Issue #44)
+    ollama_base_url: str = Field(
+        default="http://localhost:11434", description="Ollama API base URL"
+    )
+
+    # Search Configuration (Issue #105)
+    enable_reranking: bool = Field(
+        default=True,
+        description="Enable reranking globally. Future: toggle external vs local reranker.",
+    )
+
+    # Feature Flags
+    enable_neural_memory: bool = Field(default=False, description="Enable Neural Memory (Phase 3)")
+    enable_research_tools: bool = Field(
+        default=True, description="Enable research tools (Brave Search etc.)"
+    )
+
+    # Environment
+    environment: str = Field(
+        default="development", description="Environment (development/staging/production)"
+    )
+
+    # OAuth Provider Control (Issue #360)
+    auth_providers: str = Field(
+        default="auto",
+        description="Comma-separated OAuth providers to enable: 'google', 'github', 'google,github', or 'auto' (enable all configured)",
+    )
+
+    # Registration Control (Issue #349)
+    allow_registration: bool = Field(
+        default=False,
+        description="Allow new user registration via OAuth. "
+        "When False, only invited users and the first admin can register.",
+    )
+
+    # Billing Plugin (OSS: disabled by default, SaaS: enabled with Stripe)
+    billing_enabled: bool = Field(
+        default=False,
+        description="Enable billing plugin for self-service plan changes. "
+        "When disabled, plan changes are admin-only.",
+    )
+    stripe_secret_key: str | None = Field(
+        default=None, description="Stripe secret key (required when billing_enabled=True)"
+    )
+    stripe_webhook_secret: str | None = Field(
+        default=None, description="Stripe webhook signing secret"
+    )
+    stripe_price_basic: str | None = Field(
+        default=None, description="Stripe Price ID for Basic plan"
+    )
+    stripe_price_pro: str | None = Field(default=None, description="Stripe Price ID for Pro plan")
+
+    # Transactional email (Issue #478 — unblocks #469's OAuth confirm-email path)
+    email_provider: Literal["logging", "resend"] = Field(
+        default="logging",
+        description=(
+            "Active EmailService backend. 'logging' writes structured log "
+            "lines for ops to forward manually (closed-beta default). "
+            "'resend' delivers via Resend (requires resend_api_key). "
+            "Pydantic rejects other values at boot, so EMAIL_PROVIDER typos "
+            "fail loudly instead of silently falling back to logging."
+        ),
+    )
+    resend_api_key: str | None = Field(
+        default=None,
+        description="Resend API key (required when email_provider='resend')",
+    )
+    resend_from_email: str = Field(
+        default="noreply@kagura-ai.com",
+        description=(
+            "From address for transactional email. Must match a verified "
+            "sending domain on Resend; otherwise sends 403."
+        ),
+    )
+    resend_dpa_accepted_at: datetime | None = Field(
+        default=None,
+        description=(
+            "ISO 8601 timestamp when ops accepted the Resend Data Processing "
+            "Addendum (https://resend.com/legal/dpa). Required when "
+            "email_provider='resend' as a defense-in-depth GDPR Art.28 control: "
+            "without an accepted DPA on record, Resend cannot legally process "
+            "personal data on our behalf, so the boot-time validator refuses "
+            "to start the app."
+        ),
+    )
+
+    # Memory Broadlistening allowlist (Issue #496) — kill switch.
+    # Empty (default) → feature 403 globally. Comma-separated UUIDs → only listed
+    # workspaces can run analyses. Env: ANALYSIS_ENABLED_WORKSPACE_IDS.
+    # Production deploy starts empty; ops adds the kagura-dev workspace UUID first
+    # then expands gradually. Survives the new tier+quota+BYOK gates so a single
+    # env edit can stop all runs in production. v1.5 で撤去予定.
+    analysis_enabled_workspace_ids: str = Field(
+        default="",
+        description=(
+            "Comma-separated workspace UUIDs allowed to run memory analyses. "
+            "Empty = feature OFF globally (Issue #496 kill switch). "
+            "Populated = only listed workspaces. v1.5 で撤去予定."
+        ),
+    )
+
+    @property
+    def analysis_enabled_workspace_ids_list(self) -> list[str]:
+        """Parse comma-separated UUIDs into a list of lowercase strings.
+
+        Returns empty list when the setting is empty/whitespace, which the
+        gate translates into "feature 403 globally" (kill switch active).
+        UUIDs are kept as strings here; the gate compares them against
+        ``str(workspace_id).lower()`` so neither side has to construct UUID
+        objects on the hot path. Lower-casing both sides defends against
+        ops setting upper-case UUIDs in the env var (Python's ``str(UUID)``
+        always emits lower-case hex), which would otherwise silent-fail
+        with a permanent 403.
+        """
+        return [
+            s.strip().lower() for s in self.analysis_enabled_workspace_ids.split(",") if s.strip()
+        ]
+
+    # BM25 IDF Drift (Issue #343, #378)
+    bm25_drift_cron_enabled: bool = Field(
+        default=False,
+        description="Enable BM25 IDF drift cron in production (Issue #378)",
+    )
+    bm25_reveal_rate_limit_per_hour: int = Field(
+        default=10,
+        description="Max BM25 reveal-terms calls per user per hour (Issue #377)",
+    )
+
+    # Plan Tier Overrides (environment variable customization for OSS deployments)
+    plan_free_max_contexts: int | None = Field(
+        default=None, description="Override FREE plan max contexts per workspace"
+    )
+    plan_free_memory_limit: int | None = Field(
+        default=None, description="Override FREE plan memory limit"
+    )
+    plan_free_mcp_calls_per_day: int | None = Field(
+        default=None, description="Override FREE plan MCP calls/day"
+    )
+    plan_basic_max_contexts: int | None = Field(
+        default=None, description="Override BASIC plan max contexts per workspace"
+    )
+    plan_basic_memory_limit: int | None = Field(
+        default=None, description="Override BASIC plan memory limit"
+    )
+    plan_basic_mcp_calls_per_day: int | None = Field(
+        default=None, description="Override BASIC plan MCP calls/day"
+    )
+    plan_pro_max_contexts: int | None = Field(
+        default=None, description="Override PRO plan max contexts per workspace"
+    )
+    plan_pro_memory_limit: int | None = Field(
+        default=None, description="Override PRO plan memory limit"
+    )
+    plan_pro_mcp_calls_per_day: int | None = Field(
+        default=None, description="Override PRO plan MCP calls/day"
+    )
+    plan_free_storage_limit_bytes: int | None = Field(
+        default=None, description="Override FREE plan file-storage hard cap (bytes, Issue #485)"
+    )
+    plan_basic_storage_limit_bytes: int | None = Field(
+        default=None, description="Override BASIC plan file-storage hard cap (bytes, Issue #485)"
+    )
+    plan_pro_storage_limit_bytes: int | None = Field(
+        default=None, description="Override PRO plan file-storage hard cap (bytes, Issue #485)"
+    )
+    plan_free_sleep_enabled_contexts_limit: int | None = Field(
+        default=None,
+        description="Override FREE plan sleep-enabled contexts cap (Issue #560; default 0)",
+    )
+    plan_basic_sleep_enabled_contexts_limit: int | None = Field(
+        default=None,
+        description="Override BASIC plan sleep-enabled contexts cap (Issue #560; default 0)",
+    )
+    plan_pro_sleep_enabled_contexts_limit: int | None = Field(
+        default=None,
+        description="Override PRO plan sleep-enabled contexts cap (Issue #560; default 3)",
+    )
+    # Issue #709: Per-workspace BYOK embedding spend caps (USD). ``None`` =
+    # use the dataclass default in ``plan_tiers.py``. Float because the cap
+    # is a USD value (allows sub-dollar caps for Free tier).
+    plan_free_embedding_daily_cap_usd: float | None = Field(
+        default=None,
+        description="Override FREE plan daily embedding spend cap in USD (Issue #709; default 0.50)",
+    )
+    plan_free_embedding_monthly_cap_usd: float | None = Field(
+        default=None,
+        description="Override FREE plan monthly embedding spend cap in USD (Issue #709; default 15.0)",
+    )
+    plan_basic_embedding_daily_cap_usd: float | None = Field(
+        default=None,
+        description="Override BASIC plan daily embedding spend cap in USD (Issue #709; default 2.0)",
+    )
+    plan_basic_embedding_monthly_cap_usd: float | None = Field(
+        default=None,
+        description="Override BASIC plan monthly embedding spend cap in USD (Issue #709; default 60.0)",
+    )
+    plan_pro_embedding_daily_cap_usd: float | None = Field(
+        default=None,
+        description="Override PRO plan daily embedding spend cap in USD (Issue #709; default 10.0)",
+    )
+    plan_pro_embedding_monthly_cap_usd: float | None = Field(
+        default=None,
+        description="Override PRO plan monthly embedding spend cap in USD (Issue #709; default 300.0)",
+    )
+    # Issue #661's ``plan_*_max_owned_workspaces`` env overrides were removed
+    # in #675 — the cap is now per-user (``users.workspace_slot_bonus``) and
+    # no longer depends on the plan tier.
+    enforce_workspace_cap: bool = Field(
+        default=False,
+        description=(
+            "Issue #661 / #675 rollout gate. When False (default), workspace "
+            "creation is allowed unconditionally but a structured warn log "
+            "is emitted whenever a user is over their effective cap "
+            "(1 + workspace_slot_bonus). Flip to True once the cleanup "
+            "window closes — tracked in #677 (sub-C: TOCTOU + enforce flip)."
+        ),
+    )
+
+    # Plan Display Names (customizable for SaaS forks)
+    plan_free_display_name: str | None = Field(
+        default=None, description="Display name for FREE tier (default: S)"
+    )
+    plan_basic_display_name: str | None = Field(
+        default=None, description="Display name for BASIC tier (default: M)"
+    )
+    plan_pro_display_name: str | None = Field(
+        default=None, description="Display name for PRO tier (default: L)"
+    )
+
+    # Usage warning thresholds (Issue #48)
+    usage_warning_threshold: float = Field(
+        default=0.80, description="Usage warning threshold (0.0-1.0)"
+    )
+    usage_critical_threshold: float = Field(
+        default=0.95, description="Usage critical threshold (0.0-1.0)"
+    )
+
+    # Object Storage — S3-compatible backend (Issue #485 R2; generalized #994).
+    # All five credential settings accept STORAGE_* (canonical), S3_*, and R2_*
+    # (legacy) env vars via AliasChoices. The canonical name is listed FIRST so
+    # it wins when more than one is set; R2_* is kept so existing prod deploys
+    # (which set only R2_*) work unchanged. `Settings` uses extra="ignore", so
+    # dropping the r2_* alias would SILENTLY ignore prod's R2_* env -> empty
+    # endpoint -> the upload path 502s with no load-time error (#994 gate1 risk).
+    storage_backend_type: Literal["r2", "s3", "minio", "s3-compatible", "aws"] = Field(
+        default="r2",
+        description=(
+            "Object-storage backend discriminator. All use the same "
+            "S3-compatible client; only the endpoint (and, for 'aws', the "
+            "region) differs. Default 'r2' preserves the managed-cloud deploy "
+            "(Cloudflare R2). Self-hosters set 'minio' / 's3' / 'aws'. Pydantic "
+            "rejects other values at boot, so STORAGE_BACKEND_TYPE typos fail "
+            "loudly instead of 502-ing on the first upload."
+        ),
+    )
+    storage_region: str = Field(
+        default="auto",
+        validation_alias=AliasChoices("storage_region", "s3_region", "r2_region"),
+        description=(
+            "S3 region. 'auto' (default) is correct for R2 and MinIO (both "
+            "ignore it). Set the bucket's real region (e.g. 'us-east-1') for an "
+            "'aws' backend, where SigV4 needs it."
+        ),
+    )
+    storage_account_id: str = Field(
+        default="",
+        validation_alias=AliasChoices("storage_account_id", "s3_account_id", "r2_account_id"),
+        description="S3-compatible account ID (R2 account ID; unused by AWS S3 / MinIO)",
+    )
+    storage_access_key_id: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "storage_access_key_id", "s3_access_key_id", "r2_access_key_id"
+        ),
+        description="S3-compatible access key ID",
+    )
+    storage_secret_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "storage_secret_access_key",
+            "s3_secret_access_key",
+            "r2_secret_access_key",
+        ),
+        description="S3-compatible secret access key",
+    )
+    storage_bucket: str = Field(
+        default="",
+        validation_alias=AliasChoices("storage_bucket", "s3_bucket", "r2_bucket"),
+        description="Bucket name (e.g. kagura-memory-files-dev)",
+    )
+    storage_endpoint_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("storage_endpoint_url", "s3_endpoint_url", "r2_endpoint_url"),
+        description=(
+            "S3-compatible endpoint URL. R2: https://<account>.r2.cloudflarestorage.com; "
+            "MinIO: http://minio:9000; AWS S3: leave empty for the default region endpoint."
+        ),
+    )
+    file_object_max_size_mb: int = Field(
+        default=100, description="Per-file size cap in MB (Issue #485 Phase 1 = 100)"
+    )
+    presign_put_ttl_seconds: int = Field(
+        default=300, description="Presigned PUT URL lifetime in seconds (Issue #485 R4)"
+    )
+    presign_get_ttl_seconds: int = Field(
+        default=300, description="Presigned GET URL lifetime in seconds"
+    )
+    storage_checksum_binding_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "storage_checksum_binding_enabled",
+            "s3_checksum_binding_enabled",
+            "r2_checksum_binding_enabled",
+        ),
+        description=(
+            "Bind body sha256 to presigned PUT via S3 ChecksumSHA256 (Issue #556). "
+            "When True, R2 verifies the body sha256 server-side and rejects "
+            "mismatched bytes with HTTP 400 BadDigest — closes the per-workspace "
+            "dedup-poisoning gap from #485 Phase 1. REQUIRES the SDK to send the "
+            "x-amz-checksum-sha256 header (kagura-memory-python-sdk >= 0.14.0, "
+            "FilesClient shipped 2026-05-11); older SDKs (v0.13.x and below) "
+            "will fail with 403 SignatureDoesNotMatch. "
+            "Default False keeps the Phase 1 behavior so backend can deploy "
+            "ahead of SDK rollout — operators flip to True after their tenants "
+            "have updated. Plan to default True once SDK adoption stabilizes; "
+            "criteria for the upstream default flip and eventual flag removal "
+            "are codified in docs/ops/r2-checksum-binding-rollout.md §10 (#577)."
+        ),
+    )
+    allowed_file_content_types: str = Field(
+        default=(
+            "image/png,image/jpeg,image/gif,application/pdf,"
+            "text/plain,text/markdown,text/csv,application/json"
+        ),
+        description=(
+            "Comma-separated MIME allow-list for /api/v1/files/* and the MCP "
+            "file tools (Issue #553). Comparison is case-insensitive (RFC 6838). "
+            "Empty/whitespace = deny all (fail-closed); rely on the default for "
+            "the closed-beta MIME set or override via ALLOWED_FILE_CONTENT_TYPES "
+            "to widen / narrow per deployment."
+        ),
+    )
+
+    @property
+    def allowed_file_content_types_set(self) -> set[str]:
+        """Parsed allow-list (bare type/subtype, lower-cased). Empty = fail-closed.
+
+        Mirrors ``FileStorageService.reserve_upload``'s parameter-stripping so
+        an operator value like ``text/plain; charset=utf-8`` in the env var
+        normalizes to ``text/plain`` and matches an upload that strips the
+        same parameters at compare time. Boot-time validation
+        (``_validate_allowed_file_content_types``) rejects malformed entries
+        so this set never contains shapes that would silently never match.
+        """
+        return {
+            normalized
+            for s in self.allowed_file_content_types.split(",")
+            if (normalized := normalize_media_type(s))
+        }
+
+    @model_validator(mode="after")
+    def _validate_allowed_file_content_types(self) -> "Settings":
+        """Boot-time fail-fast on malformed ``ALLOWED_FILE_CONTENT_TYPES`` entries.
+
+        Empty / whitespace-only entries pass through (filtered out), so
+        ``ALLOWED_FILE_CONTENT_TYPES=""`` still resolves to fail-closed
+        (empty set, every upload rejected) without crashing the app.
+        Malformed shapes (no slash, empty type/subtype, garbage chars) crash
+        boot — they would otherwise leak into ``details["allowed"]`` of every
+        ``UnsupportedMediaTypeError`` response, exposing the misconfiguration
+        to clients without the operator noticing.
+        """
+        invalid: list[str] = []
+        for entry in (self.allowed_file_content_types or "").split(","):
+            if not entry.strip():
+                continue
+            normalized = normalize_media_type(entry)
+            if not normalized or not MEDIA_TYPE_RE.match(normalized):
+                invalid.append(entry.strip())
+        if invalid:
+            raise ValueError(
+                "ALLOWED_FILE_CONTENT_TYPES has malformed entries "
+                f"(must be 'type/subtype'): {invalid!r}"
+            )
+        return self
+
+    @field_validator("resend_dpa_accepted_at", mode="before")
+    @classmethod
+    def _coerce_blank_dpa_to_none(cls, v: Any) -> Any:
+        """Treat blank/whitespace RESEND_DPA_ACCEPTED_AT as unset.
+
+        Without this, pydantic's strict datetime parser rejects an empty or
+        whitespace-only value with "Input should be a valid datetime" before
+        the model_validator runs, bypassing the friendly DPA-URL-bearing
+        error message in _validate_resend_config. Stripping here mirrors the
+        .strip() parity treatment on resend_api_key / resend_from_email.
+        """
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @model_validator(mode="after")
+    def _validate_resend_config(self) -> "Settings":
+        """Fail-fast at Settings load when EMAIL_PROVIDER=resend is misconfigured.
+
+        Without this, EMAIL_PROVIDER=resend with no RESEND_API_KEY would boot
+        successfully and only fail at first email send — a delayed failure
+        mode that masks deployment-time config errors. Same intent for
+        RESEND_FROM_EMAIL: an empty/whitespace value would let the service
+        construct, then Resend would reject the first send with an opaque
+        4xx. Surfacing both here means misconfig surfaces in the lifespan
+        traceback, not in a request handler.
+        """
+        if self.email_provider == "resend":
+            if not (self.resend_api_key or "").strip():
+                raise ValueError("EMAIL_PROVIDER=resend requires RESEND_API_KEY to be set")
+            if not (self.resend_from_email or "").strip():
+                raise ValueError(
+                    "EMAIL_PROVIDER=resend requires RESEND_FROM_EMAIL to be a non-empty address"
+                )
+            if self.resend_dpa_accepted_at is None:
+                raise ValueError(
+                    "EMAIL_PROVIDER=resend requires RESEND_DPA_ACCEPTED_AT to be set "
+                    "(ISO 8601 timestamp when ops accepted the Resend DPA — "
+                    "see https://resend.com/legal/dpa)"
+                )
+        return self
+
+
+# Global settings instance
+_settings: Settings | None = None
+
+
+def get_settings() -> Settings:
+    """Get global settings instance.
+
+    Returns:
+        Settings instance
+
+    Raises:
+        ValueError: If required environment variables are missing
+    """
+    global _settings
+
+    if _settings is None:
+        _settings = Settings()
+
+    return _settings

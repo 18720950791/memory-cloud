@@ -1,0 +1,1078 @@
+/**
+ * APIKeysTabPanel
+ *
+ * Self-contained panel for the API Keys tab in the consolidated credentials page.
+ * Contains all state, handlers, dialogs, and rendering from the api-keys page
+ * EXCEPT PageContainer, PageHeader, and FeatureGuide (owned by the parent).
+ */
+
+"use client";
+
+import { Fragment, useEffect, useState, useCallback, useRef } from "react";
+import { useTranslations, useLocale } from "next-intl";
+import { Section } from "@/components/common/Section";
+import { ActionButton } from "@/components/common/ActionButton";
+import {
+  InlineSpinner,
+  TableLoadingState,
+} from "@/components/common/LoadingState";
+import { ErrorBanner } from "@/components/common/ErrorBanner";
+import { useWorkspace } from "@/contexts/WorkspaceContext";
+import { useAuth } from "@/contexts/AuthContext";
+import {
+  getMemberCredentials,
+  hideAPIKey,
+  regenerateAPIKey,
+  deleteWorkspaceMemberAPIKey,
+  deleteWorkspaceMemberAPIKeyById,
+  createAPIKey,
+  MemberCredentials,
+} from "@/lib/api/member-credentials";
+import { getContexts } from "@/lib/api/contexts";
+import type { Context } from "@/lib/types/context";
+import {
+  Copy,
+  Check,
+  EyeOff,
+  RefreshCw,
+  Trash2,
+  AlertTriangle,
+  Plus,
+  Key,
+  ChevronDown,
+} from "lucide-react";
+import { EmptyState } from "@/components/ui/empty-state";
+import { MaskedSecretField } from "@/components/common/MaskedSecretField";
+import { MCPConfigBlock } from "@/components/credentials/MCPConfigBlock";
+import { useAutoOpenOnFreshWindow } from "@/hooks/useAutoOpenOnFreshWindow";
+import { useCopyFeedback } from "@/hooks/useCopyFeedback";
+import { formatDateTime, formatRelativeTime } from "@/lib/utils/datetime";
+import { useToast } from "@/hooks/use-toast";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { MemberAPIKey } from "@/lib/api/member-credentials";
+
+// Auto-refresh interval: 5 minutes (refresh before 10-minute visibility expiry)
+const CREDENTIALS_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+
+export function APIKeysTabPanel() {
+  const t = useTranslations("apiKeys");
+  const tCommon = useTranslations("common");
+  const locale = useLocale();
+
+  const { currentWorkspaceId, currentWorkspace } = useWorkspace();
+  const { user } = useAuth();
+  const { toast } = useToast();
+
+  const userId = user?.id;
+
+  // URLs
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+  const baseUrl = apiUrl.replace(/\/api\/v1$/, "");
+  const mcpBaseUrl = baseUrl + "/mcp";
+  const workspaceScopedMcpUrl = currentWorkspaceId
+    ? `${baseUrl}/mcp/w/${currentWorkspaceId}`
+    : null;
+
+  const [credentials, setCredentials] = useState<MemberCredentials | null>(
+    null,
+  );
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Per-key copy feedback (independent timers per copy target — extracted
+  // into useCopyFeedback to fix the multi-target stale-state bug from the
+  // pre-batch single-shared-ref pattern).
+  const { isCopied, copyToTarget } = useCopyFeedback();
+
+  // Dialog states
+  const [showCreateKeyDialog, setShowCreateKeyDialog] = useState(false);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [createKeyError, setCreateKeyError] = useState<string | null>(null);
+  // Issue #626: public-context binding picker state. Both fields reset on
+  // dialog open/close so the operator never carries a stale selection into
+  // a fresh create flow.
+  const [bindToPublicContext, setBindToPublicContext] = useState(false);
+  const [boundContextId, setBoundContextId] = useState<string>("");
+  const [publicContexts, setPublicContexts] = useState<Context[]>([]);
+  const [loadingPublicContexts, setLoadingPublicContexts] = useState(false);
+  // Issue #626: distinguish "fetch failed" from "fetched, list is empty".
+  // Without this, a network/auth failure on getContexts() rendered the same
+  // "no public contexts available" notice as a successful-but-empty fetch,
+  // misleading the operator about the real cause.
+  const [publicContextsError, setPublicContextsError] = useState<string | null>(
+    null,
+  );
+  const [showHideApiKeyDialog, setShowHideApiKeyDialog] = useState(false);
+  const [showRegenerateApiKeyDialog, setShowRegenerateApiKeyDialog] =
+    useState(false);
+  const [showDeleteApiKeyDialog, setShowDeleteApiKeyDialog] = useState(false);
+  const [selectedKeyId, setSelectedKeyId] = useState<number | null>(null);
+  const [regenerating, setRegenerating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  // Issue #626: dedicated confirmation flow for revoking a public-bound
+  // key. Separate from the legacy showDeleteApiKeyDialog so the bound-key
+  // path stays clearly distinguished (different copy, calls the per-id
+  // delete endpoint rather than the singleton).
+  const [showBoundRevokeDialog, setShowBoundRevokeDialog] = useState(false);
+  const [boundRevokeKeyId, setBoundRevokeKeyId] = useState<number | null>(null);
+
+  // Track if component is mounted to prevent state updates after unmount
+  // (used by the load handlers; copy feedback owns its own mount tracking).
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadCredentials = useCallback(async () => {
+    if (!currentWorkspaceId || !userId) return;
+
+    try {
+      setLoading(true);
+      setError(null);
+      const data = await getMemberCredentials(currentWorkspaceId, userId);
+      if (isMountedRef.current) {
+        setCredentials(data);
+      }
+    } catch (err: unknown) {
+      if (process.env.NODE_ENV === "development") {
+        // eslint-disable-next-line no-console
+        console.error("Failed to load credentials:", err);
+      }
+      if (isMountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [currentWorkspaceId, userId]);
+
+  useEffect(() => {
+    if (currentWorkspaceId && userId) {
+      loadCredentials();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentWorkspaceId, userId]);
+
+  // Auto-refresh every 5 minutes
+  useEffect(() => {
+    if (!currentWorkspaceId || !userId) return;
+
+    const interval = setInterval(() => {
+      loadCredentials();
+    }, CREDENTIALS_REFRESH_INTERVAL_MS);
+
+    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentWorkspaceId, userId]);
+
+  // Auto-open the MCP Setup Guide whenever a NEW visibility window starts
+  // (e.g. just after key creation or regenerate). The hook respects
+  // deliberate user closes — same-timestamp re-renders do NOT reopen.
+  const [setupGuideOpen, setSetupGuideOpen] = useAutoOpenOnFreshWindow(
+    credentials?.api_keys?.[0]?.visibility_expires_at ?? null,
+  );
+
+  const handleCopy = async (text: string, key: string) => {
+    try {
+      await copyToTarget(text, key);
+    } catch {
+      // Clipboard write failure is a user-action failure (the user clicked
+      // a Copy button) — surface via destructive toast per the 3-channel
+      // error rule, not via silent console.error. copyText already tried the
+      // execCommand fallback (issue #987), so show an actionable, i18n'd hint
+      // instead of leaking the raw DOM exception string. The MCP URL is always
+      // visible in its <code> block, so the user can select + copy manually.
+      toast({
+        title: tCommon("error"),
+        description: tCommon("copyFailedManualHint"),
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleHideAPIKeyClick = (keyId: number) => {
+    setSelectedKeyId(keyId);
+    setShowHideApiKeyDialog(true);
+  };
+
+  const handleConfirmHideAPIKey = async () => {
+    if (!currentWorkspaceId || !userId) return;
+
+    try {
+      await hideAPIKey(currentWorkspaceId, userId);
+      await loadCredentials();
+      setShowHideApiKeyDialog(false);
+    } catch (err: unknown) {
+      toast({
+        title: tCommon("error"),
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleRegenerateAPIKeyClick = (keyId: number) => {
+    setSelectedKeyId(keyId);
+    setShowRegenerateApiKeyDialog(true);
+  };
+
+  const handleConfirmRegenerateAPIKey = async () => {
+    if (!currentWorkspaceId || !userId) return;
+
+    try {
+      setRegenerating(true);
+      await regenerateAPIKey(currentWorkspaceId, userId);
+      await loadCredentials();
+      setShowRegenerateApiKeyDialog(false);
+      toast({
+        title: tCommon("success"),
+        description: t("regenerateSuccess"),
+      });
+    } catch (err: unknown) {
+      toast({
+        title: tCommon("error"),
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    } finally {
+      setRegenerating(false);
+    }
+  };
+
+  const handleDeleteAPIKeyClick = (keyId: number) => {
+    setSelectedKeyId(keyId);
+    setShowDeleteApiKeyDialog(true);
+  };
+
+  const handleConfirmDeleteAPIKey = async () => {
+    if (!currentWorkspaceId || !userId || !selectedKeyId) return;
+
+    try {
+      setDeleting(true);
+      await deleteWorkspaceMemberAPIKey(
+        currentWorkspaceId,
+        userId,
+        selectedKeyId,
+      );
+      await loadCredentials();
+      setShowDeleteApiKeyDialog(false);
+      toast({
+        title: tCommon("success"),
+        description: t("deleteSuccess"),
+      });
+    } catch (err: unknown) {
+      toast({
+        title: tCommon("error"),
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  // Issue #626: load is_public=true contexts for the binding picker when
+  // the operator toggles the "bind to public context" option. Fetched on
+  // demand rather than eagerly so the credentials page stays cheap when
+  // the operator only wants regular keys.
+  const loadPublicContexts = useCallback(async () => {
+    if (publicContexts.length > 0 || loadingPublicContexts) return;
+    // Auth-loading race guard: ``userId`` is undefined during initial
+    // render. If the operator toggled the bind option before
+    // ``useAuth()`` resolved, filtering by ``created_by === undefined``
+    // would always match 0 contexts and cache an empty list, leaving
+    // the picker stuck in the "no public contexts available" state.
+    // Return early; the useEffect re-fire-on-toggle in the checkbox
+    // handler will retry once ``userId`` is populated.
+    if (!userId) return;
+    setLoadingPublicContexts(true);
+    setPublicContextsError(null);
+    try {
+      const resp = await getContexts();
+      // Filter to public contexts the current user can actually bind:
+      // backend enforces is_public=true AND created_by==user_id at the
+      // route's ownership gate (strict — null-created_by is rejected
+      // post-loop-7), so surfacing only those in the picker avoids a
+      // "selectable in UI, 403 on submit" confusion.
+      const publics = resp.contexts.filter(
+        (c) => c.is_public && c.created_by === userId,
+      );
+      setPublicContexts(publics);
+    } catch (err) {
+      // Surface fetch failure distinctly from "fetched OK, list is empty".
+      // The dialog renders publicContextsError before the empty-list
+      // notice so the operator sees the real cause (network / auth
+      // failure) instead of a misleading "set is_public=true first" hint.
+      setPublicContextsError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t("publicBindLoadError"),
+      );
+    } finally {
+      setLoadingPublicContexts(false);
+    }
+  }, [publicContexts.length, loadingPublicContexts, userId, t]);
+
+  const resetCreateDialog = () => {
+    setShowCreateKeyDialog(false);
+    setNewKeyName("");
+    setCreateKeyError(null);
+    setBindToPublicContext(false);
+    setBoundContextId("");
+    setPublicContextsError(null);
+  };
+
+  const handleCreateAPIKey = async () => {
+    if (!currentWorkspaceId || !userId) return;
+
+    try {
+      setCreateKeyError(null);
+
+      if (!newKeyName.trim()) {
+        setCreateKeyError(t("keyNameRequired"));
+        return;
+      }
+
+      // Issue #626: when bind mode is on, the context selection is required
+      // — submitting with no selection is a form-level validation failure.
+      if (bindToPublicContext && !boundContextId) {
+        setCreateKeyError(t("publicBindContextRequired"));
+        return;
+      }
+
+      await createAPIKey(currentWorkspaceId, userId, {
+        name: newKeyName,
+        ...(bindToPublicContext && boundContextId
+          ? { bound_context_id: boundContextId }
+          : {}),
+      });
+      await loadCredentials();
+      resetCreateDialog();
+
+      toast({
+        title: tCommon("success"),
+        description: t("createSuccess"),
+      });
+    } catch (err: unknown) {
+      // Use err.message when available; fall back to the i18n'd error
+      // string for non-Error rejections OR when err.message is empty.
+      // The previous fallback `String(err) || "Failed to create API key"`
+      // had a precedence bug: `String(err)` is always truthy ("undefined",
+      // "[object Object]", etc.), so the hardcoded English fallback was
+      // dead code AND it bypassed i18n.
+      setCreateKeyError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t("errorCreateKey"),
+      );
+    }
+  };
+
+  // Issue #626: per-id delete for bound keys. The legacy singleton DELETE
+  // endpoint filters on workspace_id and so cannot see bound keys (which
+  // have workspace_id IS NULL). Routes the delete through the new per-id
+  // endpoint when the key has a binding. Invoked from the bound-revoke
+  // AlertDialog confirm handler — destructive ops never fire on raw click.
+  const handleConfirmDeleteBoundKey = async () => {
+    if (!currentWorkspaceId || !userId || boundRevokeKeyId === null) return;
+    const keyId = boundRevokeKeyId;
+    try {
+      setDeleting(true);
+      await deleteWorkspaceMemberAPIKeyById(currentWorkspaceId, userId, keyId);
+      await loadCredentials();
+      setShowBoundRevokeDialog(false);
+      setBoundRevokeKeyId(null);
+      toast({
+        title: tCommon("success"),
+        description: t("deleteSuccess"),
+      });
+    } catch (err: unknown) {
+      toast({
+        title: tCommon("error"),
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  if (loading && !credentials) {
+    return <TableLoadingState rows={3} />;
+  }
+
+  const apiKeys = credentials?.api_keys || [];
+
+  // Issue #943: shared render helpers so the desktop table and the mobile card
+  // fallback render identical name/status/actions/secret affordances from one
+  // source (no behavior change vs the previous card-only layout).
+  const renderNameCell = (apiKey: MemberAPIKey) => (
+    <div className="flex items-center gap-2">
+      <span className="font-semibold text-gray-900 dark:text-gray-100">
+        {apiKey.name}
+      </span>
+      {/* Issue #626: public-bound attribution badge — independent of revocation. */}
+      {apiKey.bound_context_id && (
+        <span
+          className="text-xs bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800"
+          title={t("publicBindBadgeTitle")}
+        >
+          {t("publicBindBadge")}
+        </span>
+      )}
+    </div>
+  );
+
+  const renderStatusBadge = (apiKey: MemberAPIKey) =>
+    apiKey.revoked_at ? (
+      <span
+        className="text-xs text-red-600 dark:text-red-400 bg-red-100 dark:bg-red-900/20 px-2 py-1 rounded"
+        title={`${t("revoked")}: ${formatDateTime(apiKey.revoked_at, user?.timezone, locale)}`}
+      >
+        {t("revoked")}
+      </span>
+    ) : (
+      <span className="text-xs text-green-700 dark:text-green-400 bg-green-100 dark:bg-green-900/20 px-2 py-1 rounded">
+        {t("statusActive")}
+      </span>
+    );
+
+  // Last used: relative time, or "—" when the key has never authenticated.
+  const renderLastUsed = (apiKey: MemberAPIKey) =>
+    apiKey.last_used_at ? (
+      <span title={formatDateTime(apiKey.last_used_at, user?.timezone, locale)}>
+        {formatRelativeTime(apiKey.last_used_at, locale)}
+      </span>
+    ) : (
+      <span className="text-gray-400" aria-label={t("neverUsed")}>
+        —
+      </span>
+    );
+
+  const renderActions = (apiKey: MemberAPIKey) => (
+    <div className="flex gap-2">
+      {/* Issue #626: regenerate/hide/delete target legacy singleton endpoints
+          (workspace-scoped keys only) and are suppressed for public-bound keys;
+          bound keys get a dedicated revoke instead. */}
+      {!apiKey.bound_context_id && (
+        <ActionButton
+          onClick={() => handleRegenerateAPIKeyClick(apiKey.id)}
+          icon={<RefreshCw className="w-4 h-4" />}
+        >
+          {t("regenerate")}
+        </ActionButton>
+      )}
+      {!apiKey.revoked_at && !apiKey.bound_context_id && (
+        <ActionButton
+          onClick={() => handleDeleteAPIKeyClick(apiKey.id)}
+          variant="danger"
+          icon={<Trash2 className="w-4 h-4" />}
+        >
+          {tCommon("delete")}
+        </ActionButton>
+      )}
+      {apiKey.bound_context_id && !apiKey.revoked_at && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setBoundRevokeKeyId(apiKey.id);
+            setShowBoundRevokeDialog(true);
+          }}
+          disabled={deleting}
+          title={t("publicBindRevoke")}
+          aria-label={t("publicBindRevoke")}
+        >
+          <Trash2 className="w-4 h-4 text-red-600" />
+        </Button>
+      )}
+    </div>
+  );
+
+  // One-time plaintext reveal (create/regenerate). The only chance to copy the
+  // secret, so it stays visually prominent — rendered inline in the mobile card
+  // and as a full-width expanded row beneath its key in the desktop table.
+  const renderPlaintextReveal = (apiKey: MemberAPIKey) => (
+    <div className="bg-green-50 dark:bg-green-900/20 p-3 rounded border border-green-200 dark:border-green-800">
+      <div className="flex items-center gap-2">
+        <MaskedSecretField
+          value={apiKey.plaintext_key!}
+          displayMask={`${apiKey.key_prefix || "kag_"}•••••••••••`}
+          copyToastTitle={t("keyCopied")}
+          copyToastDescription={t("keyCopiedHint")}
+          copyErrorToastTitle={tCommon("error")}
+          copyErrorToastDescription={tCommon("copyFailedManualHint")}
+          showLabel={t("showKey")}
+          hideLabel={t("hideKey")}
+          copyLabel={t("copyToClipboard")}
+          className="flex-1"
+          data-testid={`api-key-field-${apiKey.id}`}
+        />
+        {!apiKey.bound_context_id && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            onClick={() => handleHideAPIKeyClick(apiKey.id)}
+            title={t("hideSecretNow")}
+            aria-label={t("hideSecretNow")}
+          >
+            <EyeOff className="w-4 h-4" />
+          </Button>
+        )}
+        {apiKey.visibility_expires_at &&
+          (() => {
+            const expiresAt = new Date(apiKey.visibility_expires_at);
+            const daysUntil =
+              (expiresAt.getTime() - Date.now()) / (1000 * 60 * 60 * 24);
+            if (daysUntil <= 0) return null;
+            return (
+              <span className="text-xs text-yellow-600 dark:text-yellow-400 flex items-center gap-1 whitespace-nowrap">
+                <AlertTriangle className="w-3 h-3" />
+                {daysUntil <= 30
+                  ? t("hideInTime", {
+                      time: formatRelativeTime(
+                        apiKey.visibility_expires_at,
+                        locale,
+                        false,
+                      ),
+                    })
+                  : t("hideAt", {
+                      date: formatDateTime(
+                        apiKey.visibility_expires_at,
+                        user?.timezone,
+                        locale,
+                      ),
+                    })}
+              </span>
+            );
+          })()}
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      <ErrorBanner error={error} />
+
+      {/* API Keys Section */}
+      <Section title={t("apiKeysTitle")} description={t("apiKeysDesc")}>
+        <div className="space-y-4">
+          {/* MCP Setup Guide (Collapsible) — controlled state so the
+              auto-open useEffect can react to fresh visibility windows
+              after credentials load asynchronously. */}
+          <Collapsible
+            className="border border-blue-200 dark:border-blue-800 rounded-lg"
+            open={setupGuideOpen}
+            onOpenChange={setSetupGuideOpen}
+          >
+            <CollapsibleTrigger
+              className="group flex w-full items-center justify-between cursor-pointer px-4 py-3 bg-blue-50 dark:bg-blue-900/20 hover:bg-blue-100 dark:hover:bg-blue-900/30 rounded-lg font-medium text-blue-900 dark:text-blue-100 text-sm"
+              aria-expanded={setupGuideOpen}
+            >
+              <span>📖 {t("mcpSetupGuide")}</span>
+              <ChevronDown
+                className="w-4 h-4 transition-transform duration-200 group-data-[state=open]:rotate-180"
+                aria-hidden="true"
+              />
+            </CollapsibleTrigger>
+            <CollapsibleContent className="p-4 bg-blue-50 dark:bg-blue-900/20 space-y-4">
+              {/* MCP URL */}
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-gray-700 dark:text-gray-300">
+                  MCP URL:
+                </span>
+                <code className="flex-1 bg-blue-100 dark:bg-blue-900/40 px-2 py-1 rounded border border-blue-200 dark:border-blue-800 text-xs font-mono text-blue-800 dark:text-blue-200">
+                  {workspaceScopedMcpUrl || mcpBaseUrl}
+                </code>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={() =>
+                    handleCopy(workspaceScopedMcpUrl || mcpBaseUrl, "mcp-url")
+                  }
+                  className="text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-800"
+                  title={t("copyMcpUrl")}
+                  aria-label={t("copyMcpUrl")}
+                >
+                  {isCopied("mcp-url") ? (
+                    <Check className="w-3.5 h-3.5 text-green-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </Button>
+              </div>
+
+              {/* Config Example */}
+              <div>
+                <p className="font-semibold text-gray-900 dark:text-gray-100 mb-2 text-sm">
+                  {t("mcpConfigTitle")}
+                </p>
+                <MCPConfigBlock
+                  apiKey={apiKeys[0] ?? null}
+                  mcpUrl={workspaceScopedMcpUrl || mcpBaseUrl}
+                  mcpBaseUrl={mcpBaseUrl}
+                />
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+
+          {/* SDK & Integration Links */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <a
+              href="https://github.com/kagura-ai/kagura-memory-python-sdk"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+            >
+              <span className="text-lg">🐍</span>
+              <div>
+                <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                  {t("sdkLinks.pythonSdk")}
+                </p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  pip install kagura-memory
+                </p>
+              </div>
+            </a>
+            <a
+              href={`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"}/redoc`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+            >
+              <span className="text-lg">📘</span>
+              <div>
+                <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                  {t("sdkLinks.restApi")}
+                </p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  ReDoc / OpenAPI
+                </p>
+              </div>
+            </a>
+            <a
+              href="https://github.com/kagura-ai/memory-cloud#claude-code-recommended"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-3 p-3 border border-gray-200 dark:border-gray-700 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+            >
+              <span className="text-lg">🤖</span>
+              <div>
+                <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
+                  {t("sdkLinks.claudeCode")}
+                </p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  .mcp.json
+                </p>
+              </div>
+            </a>
+          </div>
+
+          {/* Create API Key Button */}
+          <div>
+            <ActionButton
+              onClick={() => setShowCreateKeyDialog(true)}
+              icon={<Plus className="w-4 h-4" />}
+              variant="primary"
+            >
+              {t("createApiKey")}
+            </ActionButton>
+          </div>
+
+          {/* API Keys Display. Issue #943: table on desktop, card fallback on
+              narrow viewports (a table needs horizontal room). Both render from
+              the shared helpers above so behavior stays identical. */}
+          {apiKeys.length === 0 ? (
+            <EmptyState
+              icon={Key}
+              title={t("noKeysTitle")}
+              description={t("noKeysDesc")}
+              actionLabel={t("createApiKey")}
+              onAction={() => setShowCreateKeyDialog(true)}
+            />
+          ) : (
+            <>
+              {/* Desktop: table */}
+              <div className="hidden md:block border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("colName")}</TableHead>
+                      <TableHead>{t("colKey")}</TableHead>
+                      <TableHead>{t("colStatus")}</TableHead>
+                      <TableHead>{t("colLastUsed")}</TableHead>
+                      <TableHead>{t("colCreated")}</TableHead>
+                      <TableHead className="text-right">
+                        {t("colActions")}
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {apiKeys.map((apiKey) => (
+                      <Fragment key={apiKey.id}>
+                        <TableRow>
+                          <TableCell>{renderNameCell(apiKey)}</TableCell>
+                          <TableCell>
+                            <code className="text-xs bg-gray-100 dark:bg-gray-900 px-1.5 py-0.5 rounded">
+                              {apiKey.key_prefix}
+                            </code>
+                          </TableCell>
+                          <TableCell>{renderStatusBadge(apiKey)}</TableCell>
+                          <TableCell className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                            {renderLastUsed(apiKey)}
+                          </TableCell>
+                          <TableCell className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                            {formatDateTime(
+                              apiKey.created_at,
+                              user?.timezone,
+                              locale,
+                            )}
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex justify-end">
+                              {renderActions(apiKey)}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                        {/* One-time plaintext reveal: full-width expanded row so
+                            the secret stays prominent (only chance to copy it). */}
+                        {apiKey.is_visible && apiKey.plaintext_key && (
+                          <TableRow className="even:bg-transparent hover:bg-transparent">
+                            <TableCell colSpan={6} className="pt-0">
+                              {renderPlaintextReveal(apiKey)}
+                            </TableCell>
+                          </TableRow>
+                        )}
+                      </Fragment>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+
+              {/* Mobile: card fallback */}
+              <div className="space-y-3 md:hidden">
+                {apiKeys.map((apiKey) => (
+                  <div
+                    key={apiKey.id}
+                    className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      {renderNameCell(apiKey)}
+                      {renderStatusBadge(apiKey)}
+                    </div>
+                    {apiKey.is_visible && apiKey.plaintext_key ? (
+                      renderPlaintextReveal(apiKey)
+                    ) : (
+                      <div className="text-xs text-gray-400">
+                        {t("prefix")}:{" "}
+                        <code className="bg-gray-100 dark:bg-gray-900 px-1 py-0.5 rounded">
+                          {apiKey.key_prefix}
+                        </code>
+                      </div>
+                    )}
+                    {renderActions(apiKey)}
+                    <div className="text-xs text-gray-500 dark:text-gray-400 space-y-1">
+                      <p>
+                        {t("colLastUsed")}: {renderLastUsed(apiKey)}
+                      </p>
+                      <p>
+                        {t("created")}:{" "}
+                        {formatDateTime(
+                          apiKey.created_at,
+                          user?.timezone,
+                          locale,
+                        )}
+                      </p>
+                      {apiKey.revoked_at && (
+                        <p className="text-red-600 dark:text-red-400">
+                          {t("revoked")}:{" "}
+                          {formatDateTime(
+                            apiKey.revoked_at,
+                            user?.timezone,
+                            locale,
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      </Section>
+
+      {/* Create API Key Dialog */}
+      <AlertDialog
+        open={showCreateKeyDialog}
+        onOpenChange={setShowCreateKeyDialog}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("createApiKeyTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("createApiKeyDesc")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-4">
+            <div>
+              <label
+                htmlFor="create-api-key-name"
+                className="block text-sm font-medium mb-1"
+              >
+                {t("keyName")}
+              </label>
+              <Input
+                id="create-api-key-name"
+                type="text"
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                placeholder={t("keyNamePlaceholder")}
+              />
+            </div>
+
+            {/* Issue #626: public-bound key creation. Toggle off by default
+                so the existing self-service flow is unchanged for users who
+                are just minting a regular workspace-scoped key. */}
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bindToPublicContext}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setBindToPublicContext(checked);
+                    setBoundContextId("");
+                    setCreateKeyError(null);
+                    if (checked) {
+                      void loadPublicContexts();
+                    }
+                  }}
+                  className="h-4 w-4"
+                />
+                <span>{t("publicBindToggleLabel")}</span>
+              </label>
+              {bindToPublicContext && (
+                <div className="space-y-2 pl-6">
+                  {loadingPublicContexts ? (
+                    <p className="text-xs text-muted-foreground flex items-center gap-2">
+                      <InlineSpinner size="sm" />
+                      {tCommon("loading")}
+                    </p>
+                  ) : publicContextsError ? (
+                    // Fetch failure (network / auth / 5xx). Use the shared
+                    // Alert primitive per .claude/rules/frontend.md
+                    // "Errors raised inside a Dialog body → <Alert variant=
+                    // 'destructive'>". Distinct from the empty-list amber
+                    // notice below so the operator sees the real cause.
+                    <Alert variant="destructive">
+                      <AlertDescription className="text-xs">
+                        {publicContextsError}
+                      </AlertDescription>
+                    </Alert>
+                  ) : publicContexts.length === 0 ? (
+                    // Informational gating notice (prerequisite hint), NOT an
+                    // empty-list "create your first" state — keep the amber
+                    // div per .claude/rules/frontend.md "Empty States" rule
+                    // for prerequisite-not-met cases.
+                    <div className="rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-800 dark:text-amber-200">
+                      {t("publicBindNoContextsAvailable")}
+                    </div>
+                  ) : (
+                    <>
+                      <label
+                        htmlFor="create-api-key-bound-context"
+                        className="block text-xs font-medium"
+                      >
+                        {t("publicBindContextLabel")}
+                      </label>
+                      <select
+                        id="create-api-key-bound-context"
+                        className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                        value={boundContextId}
+                        onChange={(e) => setBoundContextId(e.target.value)}
+                      >
+                        <option value="">
+                          {t("publicBindContextPlaceholder")}
+                        </option>
+                        {publicContexts.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {(c.display_name || c.name) +
+                              (c.resource_id ? ` (${c.resource_id})` : "")}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="rounded-md border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-800 dark:text-amber-200">
+                        {t("publicBindWarning")}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {createKeyError && (
+              <p className="text-sm text-red-600 dark:text-red-400">
+                {createKeyError}
+              </p>
+            )}
+            <p className="text-xs text-yellow-700 dark:text-yellow-300">
+              💡 {t("securityNote")}
+            </p>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel onClick={resetCreateDialog}>
+              {tCommon("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction onClick={handleCreateAPIKey}>
+              {t("createKey")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Hide API Key Dialog */}
+      <AlertDialog
+        open={showHideApiKeyDialog}
+        onOpenChange={setShowHideApiKeyDialog}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("hideApiKeyTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("hideApiKeyWarning")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <p className="text-sm text-muted-foreground">{t("hideApiKeyNote")}</p>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{tCommon("cancel")}</AlertDialogCancel>
+            <AlertDialogAction onClick={handleConfirmHideAPIKey}>
+              {t("hideApiKey")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Regenerate API Key Dialog */}
+      <AlertDialog
+        open={showRegenerateApiKeyDialog}
+        onOpenChange={setShowRegenerateApiKeyDialog}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("regenerateApiKeyTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("regenerateApiKeyDesc")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={regenerating}>
+              {tCommon("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleConfirmRegenerateAPIKey}
+              disabled={regenerating}
+            >
+              {regenerating ? tCommon("saving") : t("regenerate")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Delete API Key Dialog */}
+      <AlertDialog
+        open={showDeleteApiKeyDialog}
+        onOpenChange={setShowDeleteApiKeyDialog}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("deleteApiKeyTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("deleteApiKeyDesc")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>
+              {tCommon("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleConfirmDeleteAPIKey}
+              disabled={deleting}
+              className="bg-red-600 hover:bg-red-700"
+            >
+              {deleting ? tCommon("saving") : tCommon("delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Issue #626: revoke confirmation for public-bound keys. Separate
+          from the legacy Delete dialog above so the copy can be specific
+          (the public surface this key was attributing to will lose its
+          per-key bucket) and the action routes through the per-id
+          endpoint rather than the singleton. */}
+      <AlertDialog
+        open={showBoundRevokeDialog}
+        onOpenChange={(open) => {
+          setShowBoundRevokeDialog(open);
+          if (!open) setBoundRevokeKeyId(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("publicBindRevoke")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {t("publicBindRevokeDesc")}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>
+              {tCommon("cancel")}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleConfirmDeleteBoundKey}
+              disabled={deleting}
+              className="bg-red-600 hover:bg-red-700"
+            >
+              {deleting ? tCommon("saving") : t("publicBindRevoke")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}

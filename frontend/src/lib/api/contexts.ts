@@ -1,0 +1,297 @@
+/**
+ * Contexts API Client
+ *
+ * Issue #82 → #160: Context-based Multi-Collection Support (renamed from Projects)
+ */
+
+import { apiClient } from "./base";
+import { ContextRole, WorkspaceRole } from "@/lib/auth/rbac";
+import type {
+  Context,
+  ContextListResponse,
+  ContextStats,
+  CreateContextRequest,
+  UpdateContextRequest,
+} from "@/lib/types/context";
+
+// Re-export types for consumers
+export type { Context, ContextListResponse, ContextStats };
+
+// ---------------------------------------------------------------------------
+// Tags (#614 / #618): GET /contexts/{id}/tags drives the tag cloud + autocomplete
+// ---------------------------------------------------------------------------
+
+export type TagSortMode = "count" | "recent" | "alpha";
+
+export interface ContextTagItem {
+  tag: string;
+  count: number;
+  /** ISO-8601 UTC; present on list_tags (#614). */
+  last_used_at?: string | null;
+  sample_summary?: string | null;
+}
+
+export interface ContextTagsResponse {
+  context_id: string;
+  tags: ContextTagItem[];
+  total: number;
+}
+
+export interface GetContextTagsParams {
+  prefix?: string;
+  limit?: number;
+  minCount?: number;
+  sort?: TagSortMode;
+  /** #618: facet the tags to memories whose summary matches this substring. */
+  q?: string;
+  /**
+   * #830: multi-tag AND drill-down. Facets the cloud to tags that co-occur on
+   * memories carrying ALL of these tags; the with_tags values are excluded
+   * from the result. Sent as repeated `?with_tags=a&with_tags=b`.
+   */
+  withTags?: string[];
+}
+
+/**
+ * List a context's tags with counts (#614). Powers the TagCloud (sort=count)
+ * and TagAutocomplete (prefix + sort=count) on the context detail page (#618).
+ */
+export async function getContextTags(
+  contextId: string,
+  params: GetContextTagsParams = {},
+): Promise<ContextTagsResponse> {
+  const sp = new URLSearchParams();
+  if (params.prefix) {
+    const trimmed = params.prefix.trim();
+    if (trimmed) sp.set("prefix", trimmed);
+  }
+  if (params.limit != null) sp.set("limit", String(params.limit));
+  if (params.minCount != null) sp.set("min_count", String(params.minCount));
+  if (params.sort) sp.set("sort", params.sort);
+  if (params.q) {
+    const trimmed = params.q.trim();
+    if (trimmed) sp.set("q", trimmed);
+  }
+  for (const tag of params.withTags ?? []) {
+    const trimmed = tag.trim();
+    if (trimmed) sp.append("with_tags", trimmed);
+  }
+  const qs = sp.toString();
+  return apiClient.get<ContextTagsResponse>(
+    `/api/v1/contexts/${contextId}/tags${qs ? `?${qs}` : ""}`,
+  );
+}
+
+/**
+ * Get all contexts for the current user
+ */
+export async function getContexts(): Promise<ContextListResponse> {
+  return apiClient.get<ContextListResponse>("/api/v1/contexts");
+}
+
+// Issue #246: getCurrentContext() removed (context always explicit from URL)
+
+/**
+ * Get a specific context by ID
+ */
+export async function getContext(contextId: string): Promise<Context> {
+  return apiClient.get<Context>(`/api/v1/contexts/${contextId}`);
+}
+
+/**
+ * Get context statistics
+ */
+export async function getContextStats(
+  contextId: string,
+): Promise<ContextStats> {
+  return apiClient.get<ContextStats>(`/api/v1/contexts/${contextId}/stats`);
+}
+
+/**
+ * Create a new context
+ */
+export async function createContext(
+  data: CreateContextRequest,
+): Promise<Context> {
+  return apiClient.post<Context>("/api/v1/contexts", data);
+}
+
+/**
+ * Update a context
+ */
+export async function updateContext(
+  contextId: string,
+  data: UpdateContextRequest,
+): Promise<Context> {
+  return apiClient.put<Context>(`/api/v1/contexts/${contextId}`, data);
+}
+
+// Issue #246: switchContext() removed (use URL navigation: router.push(`/memories?context=${contextId}`))
+
+/**
+ * Delete a context
+ */
+export async function deleteContext(contextId: string): Promise<void> {
+  await apiClient.delete<void>(`/api/v1/contexts/${contextId}`);
+}
+
+// ============================================================================
+// Context Search Config APIs (Issue #130)
+// ============================================================================
+
+export interface ContextSearchConfig {
+  context_id: string;
+  semantic_weight: number;
+  bm25_weight: number;
+  fetch_factor: number;
+  use_rerank: boolean;
+  reranker_provider: "voyage" | "cohere" | "ollama";
+  reranker_model: string;
+  embedding_model?: string;
+  embedding_dimensions?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContextSearchConfigUpdate {
+  semantic_weight: number;
+  bm25_weight: number;
+  fetch_factor: number;
+  use_rerank: boolean;
+  reranker_provider: "voyage" | "cohere" | "ollama";
+  reranker_model: string;
+}
+
+/**
+ * Get context search configuration
+ */
+export async function getContextSearchConfig(
+  contextId: string,
+): Promise<ContextSearchConfig> {
+  return apiClient.get<ContextSearchConfig>(
+    `/api/v1/contexts/${contextId}/search-config`,
+  );
+}
+
+/**
+ * Update context search configuration
+ */
+export async function updateContextSearchConfig(
+  contextId: string,
+  data: ContextSearchConfigUpdate,
+): Promise<ContextSearchConfig> {
+  return apiClient.put<ContextSearchConfig>(
+    `/api/v1/contexts/${contextId}/search-config`,
+    data,
+  );
+}
+
+/**
+ * Reset context search configuration to defaults
+ */
+export async function resetContextSearchConfig(
+  contextId: string,
+): Promise<ContextSearchConfig> {
+  return apiClient.post<ContextSearchConfig>(
+    `/api/v1/contexts/${contextId}/search-config/reset`,
+  );
+}
+
+// ============================================================================
+// Context Members Management (Issue #165)
+// ============================================================================
+
+export interface ContextMember {
+  user_id: string;
+  user_name: string | null;
+  user_email: string | null;
+  // Cross-axis union: workspace-role-derived rows carry WorkspaceRole (owners/admins and viewers),
+  // while explicit ContextMember rows carry ContextRole.
+  role: WorkspaceRole | ContextRole;
+  added_at: string | null; // null only for workspace owner/admin rows (viewer rows use joined_at)
+  is_workspace_admin: boolean; // true if access is via workspace role
+}
+
+export interface AddContextMemberRequest {
+  user_id: string;
+  role: ContextRole;
+}
+
+export interface UpdateContextMemberRoleRequest {
+  role: ContextRole;
+}
+
+/**
+ * List all members of a context
+ */
+export async function listContextMembers(
+  contextId: string,
+): Promise<ContextMember[]> {
+  return apiClient.get<ContextMember[]>(
+    `/api/v1/contexts/${contextId}/members`,
+  );
+}
+
+/**
+ * Add a member to a context
+ */
+export async function addContextMember(
+  contextId: string,
+  data: AddContextMemberRequest,
+): Promise<ContextMember> {
+  return apiClient.post<ContextMember>(
+    `/api/v1/contexts/${contextId}/members`,
+    data,
+  );
+}
+
+/**
+ * Update a context member's role
+ */
+export async function updateContextMemberRole(
+  contextId: string,
+  userId: string,
+  data: UpdateContextMemberRoleRequest,
+): Promise<ContextMember> {
+  return apiClient.put<ContextMember>(
+    `/api/v1/contexts/${contextId}/members/${userId}`,
+    data,
+  );
+}
+
+/**
+ * Remove a member from a context
+ */
+export async function removeContextMember(
+  contextId: string,
+  userId: string,
+): Promise<void> {
+  return apiClient.delete<void>(
+    `/api/v1/contexts/${contextId}/members/${userId}`,
+  );
+}
+
+// ============================================================================
+// Embedding Models (Issue #49)
+// ============================================================================
+
+export interface EmbeddingModel {
+  name: string;
+  dimensions: number;
+  provider: string;
+  available: boolean;
+}
+
+export interface EmbeddingModelsResponse {
+  models: EmbeddingModel[];
+  default_model: string;
+}
+
+/**
+ * Get available embedding models with availability status
+ */
+export async function getEmbeddingModels(): Promise<EmbeddingModelsResponse> {
+  return apiClient.get<EmbeddingModelsResponse>(
+    "/api/v1/system/embedding/models",
+  );
+}

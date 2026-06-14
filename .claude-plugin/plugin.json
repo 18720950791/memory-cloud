@@ -1,0 +1,20 @@
+{
+  "name": "kagura-memory",
+  "version": "0.31.0",
+  "description": "Kagura Memory Cloud plugin — session management, memory recall/save, and setup tools",
+  "author": {
+    "name": "Kagura AI, Inc.",
+    "url": "https://github.com/kagura-ai"
+  },
+  "homepage": "https://github.com/kagura-ai/memory-cloud",
+  "repository": "https://github.com/kagura-ai/memory-cloud",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "mcp",
+    "ai-memory",
+    "session-management",
+    "knowledge-base"
+  ],
+  "commands": ["./claude-skills/"]
+}

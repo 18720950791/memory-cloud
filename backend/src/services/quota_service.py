@@ -1,0 +1,730 @@
+"""Quota Service for Plan Tier Enforcement.
+
+Issue #149: Implements quota checking and feature gating for Free/Basic/Pro plans.
+
+Responsibilities:
+- Check memory quotas before creating memories
+- Check feature access (reranking, OAuth, Memory Agent)
+- Check multi-workspace restrictions
+- Provide quota status and warnings
+"""
+
+import time
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from config.plan_tiers import PLAN_TIERS, get_plan_tier, has_feature
+from models.auth import (
+    Context,
+    UsageStats,
+    Workspace,
+    WorkspaceInvitation,
+    WorkspaceMember,
+)
+from models.memory import Memory
+from services.effective_quota_service import EffectiveQuotaService
+from utils.datetime import utcnow
+from utils.exceptions import FeatureNotAvailableError, QuotaExceededError
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+class QuotaService:
+    """Service for checking quotas and feature access based on plan tiers.
+
+    Issue #149: Plan tier enforcement.
+    """
+
+    def __init__(self, db: AsyncSession):
+        """Initialize quota service.
+
+        Args:
+            db: Database session
+        """
+        self.db = db
+
+    # ========================================================================
+    # Memory Quota Checks
+    # ========================================================================
+
+    async def check_memory_quota(
+        self,
+        workspace_id: UUID,
+        raise_on_exceeded: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Check if workspace can create more memories.
+
+        Args:
+            workspace_id: Workspace ID
+            raise_on_exceeded: If True, raise QuotaExceededError instead of returning False
+
+        Returns:
+            Tuple of (can_create, error_message)
+
+        Raises:
+            QuotaExceededError: If raise_on_exceeded=True and quota exceeded
+        """
+        # Issue #273 H-5: Add row-level locking to prevent race conditions
+        # Get workspace with plan limits (with FOR UPDATE lock)
+        workspace_result = await self.db.execute(
+            select(Workspace)
+            .where(Workspace.id == workspace_id)
+            .with_for_update()  # Lock workspace row during quota check
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            error = f"Workspace {workspace_id} not found"
+            if raise_on_exceeded:
+                raise QuotaExceededError(error)
+            return False, error
+
+        # Count memories across all workspace members (optimized single query with JOIN)
+        # Issue #273 C-2: Add NULL workspace_id and deleted_at filters to prevent quota bypass
+        # Note: This count is still subject to TOCTOU race conditions between check and insert.
+        #       For strict enforcement, consider adding a database CHECK constraint.
+        memory_count_result = await self.db.execute(
+            select(func.count(Memory.id))
+            .select_from(Memory)
+            .join(WorkspaceMember, Memory.user_id == WorkspaceMember.user_id)
+            .where(
+                WorkspaceMember.workspace_id == workspace_id,
+                Memory.workspace_id.isnot(None),  # Exclude NULL workspace_id (orphaned memories)
+                Memory.deleted_at.is_(None),  # Exclude soft-deleted memories
+            )
+        )
+        current_count = memory_count_result.scalar() or 0
+
+        # If no memories, workspace has no usage
+        if current_count == 0:
+            return True, None
+
+        # Issue #238: Use effective quotas (base + addons)
+        effective_quota_service = EffectiveQuotaService(self.db)
+        effective_quotas = await effective_quota_service.get_effective_quotas(workspace_id)
+        memory_limit = effective_quotas["memory_limit"]
+
+        # Check against effective limit
+        if current_count >= memory_limit:
+            error = (
+                f"Memory quota exceeded. "
+                f"Current: {current_count}, Limit: {memory_limit} ({workspace.plan_name} plan + addons)"
+            )
+            logger.warning(
+                "memory_quota_exceeded",
+                workspace_id=str(workspace_id),
+                current=current_count,
+                limit=memory_limit,
+                plan=workspace.plan_name,
+            )
+
+            if raise_on_exceeded:
+                raise QuotaExceededError(error)
+            return False, error
+
+        return True, None
+
+    # ========================================================================
+    # Feature Access Checks
+    # ========================================================================
+
+    async def check_feature_access(
+        self,
+        workspace_id: UUID,
+        feature: str,
+        raise_on_denied: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Check if workspace's plan includes a feature.
+
+        Args:
+            workspace_id: Workspace ID
+            feature: Feature name (e.g., 'reranking', 'oauth', 'memory_agent')
+            raise_on_denied: If True, raise FeatureNotAvailableError
+
+        Returns:
+            Tuple of (has_access, error_message)
+
+        Raises:
+            FeatureNotAvailableError: If raise_on_denied=True and feature not available
+        """
+        # Get workspace
+        workspace_result = await self.db.execute(
+            select(Workspace).where(Workspace.id == workspace_id)
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            error = f"Workspace {workspace_id} not found"
+            if raise_on_denied:
+                raise FeatureNotAvailableError(error)
+            return False, error
+
+        # Check if plan includes feature
+        if not has_feature(workspace.plan_name, feature):
+            # Get required plan tier
+            from config.plan_tiers import get_required_plan_for_feature
+
+            try:
+                required_plan = get_required_plan_for_feature(feature)
+                plan_display = PLAN_TIERS[required_plan].display_name
+            except (ValueError, KeyError):
+                required_plan = "unknown"
+                plan_display = "higher"
+
+            error = (
+                f"Feature '{feature}' not available on {workspace.plan_name} plan. "
+                f"Upgrade to {plan_display} plan to access this feature."
+            )
+            logger.info(
+                "feature_access_denied",
+                workspace_id=str(workspace_id),
+                feature=feature,
+                plan=workspace.plan_name,
+                required_plan=required_plan,
+            )
+
+            if raise_on_denied:
+                raise FeatureNotAvailableError(error)
+            return False, error
+
+        return True, None
+
+    # ========================================================================
+    # Multi-workspace Restrictions
+    # ========================================================================
+
+    async def check_workspace_creation_allowed(
+        self,
+        user_id: str,
+        raise_on_denied: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Check if user can create another workspace.
+
+        Issue #276 (updated by Issue #661, refined by #674/#675): the
+        owned-workspace cap is ``1 (base) + users.workspace_slot_bonus``.
+        Joined workspaces (via invite) do not count toward this limit —
+        they consume the inviting workspace's seat quota, which the
+        inviter pays for.
+
+        Issue #677 (sub-C): a per-user ``pg_advisory_xact_lock`` is
+        acquired before the count/cap read to close the TOCTOU race
+        where two concurrent create paths could each observe
+        ``count < cap`` and both insert. The lock is xact-scoped, so
+        the caller must wrap the cap check and the workspace insert in
+        the same transaction for the serialization to extend across
+        the insert.
+
+        Rollout (Issue #661, refined by #677): when
+        ``settings.enforce_workspace_cap`` is False (default), the
+        method logs over-cap creates but still returns OK so affected
+        accounts surface via telemetry. Lock-acquire failures
+        (``lock_timeout`` or unexpected DB errors) follow a hybrid fail
+        policy: deny when ``enforce=True`` (cap is the safety
+        invariant), allow + log when ``enforce=False`` (log-only mode
+        must not generate false denials).
+
+        Args:
+            user_id: User ID
+            raise_on_denied: If True, raise QuotaExceededError
+
+        Returns:
+            Tuple of (can_create, error_message)
+
+        Raises:
+            QuotaExceededError: If raise_on_denied=True, the limit is
+                reached, AND ``settings.enforce_workspace_cap`` is True.
+        """
+        from config.settings import get_settings
+        from utils.plan_resolver import get_user_workspace_cap_summary
+
+        settings = get_settings()
+
+        # Issue #677 (sub-C): acquire a per-user advisory lock so the
+        # subsequent count/cap read and the caller's workspace insert
+        # serialize per user_id. On lock_timeout / DB error the
+        # transaction is in error state and MUST be rolled back before
+        # any further statement — Postgres rejects everything until then.
+        # Hybrid fail policy: deny when enforced (cap is the safety
+        # invariant), allow when not enforced (log-only must not
+        # produce false denials).
+        lock_wait_ms: float | None = None
+        try:
+            lock_wait_ms = await self._acquire_workspace_create_lock(user_id)
+        except DBAPIError as exc:
+            # Catch the broader SQLAlchemy DBAPI wrapper so we cover every
+            # driver mapping for SQLSTATE 55P03 — asyncpg has historically
+            # mapped lock-cancellation to several exception subclasses, so
+            # narrowing to OperationalError would let real lock_timeouts
+            # bypass this branch (PR #686 Copilot review). asyncpg surfaces
+            # the SQLSTATE as ``sqlstate``; psycopg2 as ``pgcode``.
+            sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            reason = "lock_timeout" if sqlstate == "55P03" else "lock_error"
+            logger.warning(
+                "workspace_create_lock_failed",
+                user_id=user_id,
+                reason=reason,
+                sqlstate=sqlstate,
+                enforced=settings.enforce_workspace_cap,
+            )
+            # The session is poisoned until rollback — issue it before
+            # we either deny or fall back to allow.
+            await self.db.rollback()
+            if settings.enforce_workspace_cap:
+                error = "Workspace creation temporarily unavailable. Please retry in a moment."
+                if raise_on_denied:
+                    raise QuotaExceededError(error) from exc
+                return False, error
+            # enforce=False: log-only mode must not generate false
+            # denials on infrastructure errors — allow the create.
+            return True, None
+
+        # Issue #675 (epic #674 sub-A): cap = 1 (base) + users.workspace_slot_bonus.
+        # The plan_resolver helper returns both numbers in a single SELECT
+        # (JOIN of users + workspaces) so the gate and the dashboard read
+        # consistent state.
+        workspace_count, cap = await get_user_workspace_cap_summary(self.db, user_id)
+
+        if workspace_count >= cap:
+            error = (
+                f"Workspace limit reached. "
+                f"You currently own {workspace_count} workspace(s) "
+                f"(cap: {cap}). You can still join other workspaces "
+                f"as a member via invite."
+            )
+            logger.warning(
+                "workspace_creation_denied",
+                user_id=user_id,
+                current_owned_workspaces=workspace_count,
+                max_owned_workspaces=cap,
+                enforced=settings.enforce_workspace_cap,
+                lock_wait_ms=lock_wait_ms,
+                reason="over_cap",
+            )
+
+            # Issue #661 rollout gate: when the flag is off, log but allow.
+            if not settings.enforce_workspace_cap:
+                return True, None
+
+            if raise_on_denied:
+                # Issue #680: carry structured fields in ``details`` so clients
+                # (e.g. WorkspaceCreateForm) can localize the message instead of
+                # surfacing the English string verbatim. ``quota_type`` is the
+                # discriminator the frontend keys off (``error`` stays the shared
+                # ``QUOTA-001``); ``owned_count`` / ``cap`` feed the i18n
+                # placeholders. Future quota types follow the same convention.
+                raise QuotaExceededError(
+                    error,
+                    quota_type="workspace_limit_reached",
+                    owned_count=workspace_count,
+                    cap=cap,
+                )
+            return False, error
+
+        # Info-level success log so the 7-day observation window can
+        # measure lock_wait_ms p99 across normal (under-cap) creates,
+        # not just denials — without this, contention is invisible
+        # until users hit the cap (PR #686 loop 4 review).
+        logger.info(
+            "workspace_create_gate_passed",
+            user_id=user_id,
+            current_owned_workspaces=workspace_count,
+            max_owned_workspaces=cap,
+            lock_wait_ms=lock_wait_ms,
+            enforced=settings.enforce_workspace_cap,
+        )
+        return True, None
+
+    async def _acquire_workspace_create_lock(self, user_id: str) -> float:
+        """Acquire a per-user advisory lock for workspace-creation cap gating.
+
+        Issue #677 (sub-C): serializes concurrent create paths for the
+        same user so the cap check and the caller's insert behave as
+        one critical section. The lock is xact-scoped — Postgres releases
+        it on commit/rollback, so the calling transaction must hold both
+        the cap check and the insert for the lock to fully serialize the
+        read-then-write.
+
+        ``SET LOCAL lock_timeout = '5s'`` keeps a pathologically long
+        peer transaction from stalling our worker indefinitely. On
+        timeout Postgres raises SQLSTATE 55P03 (``lock_not_available``);
+        the caller maps that to fail-closed vs fail-open via
+        ``settings.enforce_workspace_cap``.
+
+        ``hashtextextended(:key, 0)`` returns a 64-bit hash matching
+        the bigint signature of single-key ``pg_advisory_xact_lock``.
+        At 64 bits the birthday-paradox collision probability is
+        negligible (~2^32 users for 50%) — vs ``hashtext`` which is
+        32-bit and would collide at ~65k users, potentially causing
+        unrelated users to block each other under load (PR #686
+        loop 4 review).
+
+        Coverage note: this helper only serializes callers of
+        ``check_workspace_creation_allowed``. The auto-create paths
+        ``WorkspaceService.ensure_personal_workspace`` and
+        ``ContextService._ensure_personal_workspace`` insert personal
+        workspaces directly without going through this gate. Closing
+        the cap on those paths is tracked separately (out of scope
+        for #677, which is the user-initiated ``POST /workspaces``
+        gate).
+
+        Args:
+            user_id: User ID (OAuth ``sub`` claim).
+
+        Returns:
+            Elapsed wait time in milliseconds (float — sub-millisecond
+            precision matters when distinguishing "fast path, no
+            contention" from "lock granted immediately after queue
+            drain"). Measurement scope is the advisory-lock acquire
+            statement only — the preceding ``SET LOCAL`` round-trip is
+            excluded, so the value reflects time spent waiting for the
+            lock plus the single SELECT round-trip (typically <2 ms
+            without contention).
+        """
+        lock_key = f"workspace_create:{user_id}"
+
+        # SET LOCAL applies to the rest of the current transaction, not
+        # just to the immediately-following statement. The caller's
+        # transaction continues past this helper into the workspace
+        # INSERT (and any other statements WorkspaceService.create_workspace
+        # issues), which must NOT inherit a 5s lock_timeout — without the
+        # reset below they would unexpectedly time out on any lock wait
+        # (PR #686 Copilot review). The acquire is bracketed by SET to
+        # 5s on entry and reset to '0' (no timeout, session default) on
+        # exit so the remainder of the caller's transaction is unaffected.
+        await self.db.execute(text("SET LOCAL lock_timeout = '5s'"))
+
+        start = time.monotonic()
+        acquired = False
+        try:
+            await self.db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))").bindparams(
+                    key=lock_key
+                )
+            )
+            acquired = True
+        finally:
+            elapsed_ms = (time.monotonic() - start) * 1000
+
+        # Reset is OUTSIDE the try/finally: we only run it on success, and
+        # we let any reset error bubble up so the caller sees the poisoned
+        # session and applies the lock-error policy (PR #686 loop 3 review).
+        # When ``acquired`` is False, the tx is in error state from the
+        # acquire failure — the caller's except branch will rollback and
+        # clear the lock_timeout setting along with it.
+        if acquired:
+            await self.db.execute(text("SET LOCAL lock_timeout = '0'"))
+        return elapsed_ms
+
+    async def check_context_creation_allowed(
+        self,
+        workspace_id: UUID,
+        raise_on_denied: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Check if workspace can create another context.
+
+        Free plan: Max 1 context/workspace
+        Basic/Pro: Unlimited contexts
+
+        Args:
+            workspace_id: Workspace ID
+            raise_on_denied: If True, raise QuotaExceededError
+
+        Returns:
+            Tuple of (can_create, error_message)
+
+        Raises:
+            QuotaExceededError: If raise_on_denied=True and limit reached
+        """
+        # Get workspace
+        workspace_result = await self.db.execute(
+            select(Workspace).where(Workspace.id == workspace_id)
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            error = f"Workspace {workspace_id} not found"
+            if raise_on_denied:
+                raise QuotaExceededError(error)
+            return False, error
+
+        # Get effective limit (plan base + addon bonus)
+        plan = get_plan_tier(workspace.plan_name)
+        max_contexts = plan.max_contexts_per_workspace + (workspace.addon_context_bonus or 0)
+
+        # Count current contexts
+        context_count_result = await self.db.execute(
+            select(func.count(Context.id)).where(
+                Context.workspace_id == workspace_id,
+                Context.deleted_at.is_(None),
+            )
+        )
+        context_count = context_count_result.scalar() or 0
+
+        # Check against limit
+        if context_count >= max_contexts:
+            error = (
+                f"Context limit reached. "
+                f"Your {plan.display_name} plan allows {max_contexts} context(s) per workspace. "
+                f"Upgrade to Basic or Pro plan for multiple contexts."
+            )
+            logger.warning(
+                "context_creation_denied",
+                workspace_id=str(workspace_id),
+                current_contexts=context_count,
+                max_contexts=max_contexts,
+                plan=workspace.plan_name,
+            )
+
+            if raise_on_denied:
+                raise QuotaExceededError(error)
+            return False, error
+
+        return True, None
+
+    # ========================================================================
+    # Member Quota Checks (Issue #229)
+    # ========================================================================
+
+    async def check_member_quota(
+        self,
+        workspace_id: UUID,
+        raise_on_exceeded: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Check if workspace can invite more members.
+
+        Counts both current members and pending (non-expired) invitations
+        to prevent over-inviting.
+
+        Args:
+            workspace_id: Workspace ID
+            raise_on_exceeded: If True, raise QuotaExceededError
+
+        Returns:
+            Tuple of (can_invite, error_message)
+
+        Raises:
+            QuotaExceededError: If raise_on_exceeded=True and quota exceeded
+
+        Issue #229: Implement team member limit (10 members max for Pro plan)
+        """
+        # Get workspace
+        workspace_result = await self.db.execute(
+            select(Workspace).where(Workspace.id == workspace_id)
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            error = f"Workspace {workspace_id} not found"
+            if raise_on_exceeded:
+                raise QuotaExceededError(error)
+            return False, error
+
+        # Count current members
+        member_count_result = await self.db.execute(
+            select(func.count(WorkspaceMember.id)).where(
+                WorkspaceMember.workspace_id == workspace_id
+            )
+        )
+        member_count = member_count_result.scalar() or 0
+
+        # Count pending invitations (not accepted, not expired)
+        pending_count_result = await self.db.execute(
+            select(func.count(WorkspaceInvitation.id)).where(
+                WorkspaceInvitation.workspace_id == workspace_id,
+                WorkspaceInvitation.accepted_at.is_(None),
+                or_(
+                    WorkspaceInvitation.expires_at.is_(None),
+                    WorkspaceInvitation.expires_at > utcnow(),
+                ),
+            )
+        )
+        pending_count = pending_count_result.scalar() or 0
+
+        total_used = member_count + pending_count
+
+        # Check limit using EffectiveQuotaService to avoid drift
+        from services.effective_quota_service import EffectiveQuotaService
+
+        effective = await EffectiveQuotaService(self.db).get_effective_quotas(workspace_id)
+        max_members = effective["max_members"]
+        if total_used >= max_members:
+            error = (
+                f"Member limit reached ({max_members} seats). "
+                f"Current members: {member_count}, Pending invitations: {pending_count}. "
+                f"Upgrade your plan or add member slots to invite more."
+            )
+            logger.warning(
+                "member_quota_exceeded",
+                workspace_id=str(workspace_id),
+                member_count=member_count,
+                pending_count=pending_count,
+                total_used=total_used,
+                limit=max_members,
+                plan=workspace.plan_name,
+            )
+
+            if raise_on_exceeded:
+                raise QuotaExceededError(error)
+            return False, error
+
+        return True, None
+
+    # ========================================================================
+    # MCP Rate Limit (Issue #149)
+    # ========================================================================
+
+    async def count_mcp_calls_today(self, workspace_id: UUID) -> int:
+        """Count today's MCP tool calls for a workspace.
+
+        Lightweight helper — only runs the COUNT query without fetching workspace.
+        Used by get_usage to avoid redundant workspace lookup.
+
+        Args:
+            workspace_id: Workspace ID
+
+        Returns:
+            Number of MCP calls today
+        """
+        today = utcnow().date()
+        count_result = await self.db.execute(
+            select(func.count(UsageStats.id)).where(
+                UsageStats.workspace_id == workspace_id,
+                UsageStats.date == today,
+                UsageStats.method == "MCP",
+            )
+        )
+        return count_result.scalar() or 0
+
+    async def check_mcp_rate_limit(
+        self,
+        workspace_id: UUID,
+    ) -> tuple[bool, int, int]:
+        """Check if workspace has remaining MCP calls for today.
+
+        Counts today's MCP tool calls from usage_stats and compares
+        against effective_mcp_calls_per_day quota.
+
+        Uses existing idx_usage_stats_workspace_date index.
+
+        Args:
+            workspace_id: Workspace ID
+
+        Returns:
+            Tuple of (allowed, used_today, daily_limit).
+            allowed=False when used_today >= daily_limit.
+
+        Raises:
+            ValueError: If workspace not found
+        """
+        # Fetch workspace first to short-circuit on missing workspace before COUNT
+        workspace_result = await self.db.execute(
+            select(Workspace).where(Workspace.id == workspace_id)
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            raise ValueError(f"Workspace {workspace_id} not found")
+
+        today = utcnow().date()
+
+        count_result = await self.db.execute(
+            select(func.count(UsageStats.id)).where(
+                UsageStats.workspace_id == workspace_id,
+                UsageStats.date == today,
+                UsageStats.method == "MCP",
+            )
+        )
+        used_today = count_result.scalar() or 0
+
+        daily_limit = workspace.effective_mcp_calls_per_day
+
+        if used_today >= daily_limit:
+            logger.warning(
+                "mcp_rate_limit_exceeded",
+                workspace_id=str(workspace_id),
+                used_today=used_today,
+                daily_limit=daily_limit,
+                plan=workspace.plan_name,
+            )
+            return False, used_today, daily_limit
+
+        return True, used_today, daily_limit
+
+    # ========================================================================
+    # Quota Status
+    # ========================================================================
+
+    async def get_quota_status(self, workspace_id: UUID) -> dict[str, Any]:
+        """Get comprehensive quota status for workspace.
+
+        Returns current usage, limits, and warning flags.
+
+        Args:
+            workspace_id: Workspace ID
+
+        Returns:
+            Dict with quota status:
+                - memory: {current, limit, percentage, warning, exceeded}
+                - features: {reranking, oauth, memory_agent} (bool)
+        """
+        # Get workspace
+        workspace_result = await self.db.execute(
+            select(Workspace).where(Workspace.id == workspace_id)
+        )
+        workspace = workspace_result.scalar_one_or_none()
+
+        if not workspace:
+            return {}
+
+        # Get plan tier
+        plan = get_plan_tier(workspace.plan_name)
+
+        # Get all member user_ids
+        members_result = await self.db.execute(
+            select(WorkspaceMember.user_id).where(WorkspaceMember.workspace_id == workspace_id)
+        )
+        member_ids = [row[0] for row in members_result.all()]
+
+        # Calculate memory usage
+        # Issue #273 C-2: Add NULL workspace_id and deleted_at filters to prevent quota bypass
+        if member_ids:
+            memory_count_result = await self.db.execute(
+                select(func.count(Memory.id)).where(
+                    Memory.user_id.in_(member_ids),
+                    Memory.workspace_id.isnot(
+                        None
+                    ),  # Exclude NULL workspace_id (orphaned memories)
+                    Memory.deleted_at.is_(None),  # Exclude soft-deleted memories
+                )
+            )
+            memory_count = memory_count_result.scalar() or 0
+        else:
+            memory_count = 0
+
+        # Calculate percentages
+        effective_limit = workspace.effective_memory_limit
+        memory_percentage = (memory_count / effective_limit * 100) if effective_limit > 0 else 0
+
+        return {
+            "memory": {
+                "current": memory_count,
+                "limit": effective_limit,
+                "percentage": round(memory_percentage, 2),
+                "warning": memory_percentage >= 80,
+                "exceeded": memory_percentage >= 100,
+            },
+            "features": {
+                "reranking": "reranking" in plan.features,
+                "oauth": "oauth" in plan.features,
+                "memory_agent": "memory_agent" in plan.features,
+            },
+            "plan": {
+                "name": workspace.plan_name,
+                "display_name": plan.display_name,
+            },
+        }
